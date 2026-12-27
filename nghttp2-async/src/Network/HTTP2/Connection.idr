@@ -14,6 +14,7 @@ import Network.HTTP2.Transport
 import System.NGHTTP2.Session
 
 %default covering
+%logging 1
 
 ||| The session owner's inbox.
 ||| Input transfers temporary access to the reader's fixed buffer.
@@ -81,11 +82,13 @@ copyPart : Has NGHTTP2Error es => Has HTTP2Error es
         => Session role -> CArrayS World 65536 Bits8 -> EventPart
         -> Bits32 -> Async e es (List Bits8)
 copyPart s buf part expected =
-  if expected == 0 then pure []
-  else do
-    n <- nghttp2 (copyEvent s part buf)
-    if n /= cast expected then throw EventCopyMismatch
-      else eliftEither (readSlice buf 0 (cast n))
+  if expected == 0
+    then pure []
+    else do
+      n <- nghttp2 (copyEvent s part buf)
+      if n /= cast expected
+        then throw EventCopyMismatch
+        else eliftEither (readSlice buf 0 (cast n))
 
 ||| Drain copied native events without awaiting any application queue.
 ||| The synchronous sink can route them into separately bounded storage.
@@ -111,15 +114,19 @@ feed : Has NGHTTP2Error es => Has HTTP2Error es
     => Session role -> WireBuffer -> CArrayS World 65536 Bits8
     -> EventSink -> Bits64 -> Async e es ()
 feed s buf scratch sink n =
-  if n == 0 then pure ()
-  else do
-    used <- nghttp2 (receive s buf n)
-    if used == 0 || used > n then throw (InvalidReceiveCount used n)
+  if n == 0
+    then pure ()
     else do
-      drain s scratch sink
-      if used == n then pure () else do
-        eliftEither (compact buf (cast used) (cast (n - used)))
-        feed s buf scratch sink (n - used)
+      used <- nghttp2 (receive s buf n)
+      if used == 0 || used > n
+        then throw (InvalidReceiveCount used n)
+        else do
+          drain s scratch sink
+          if used == n
+            then pure ()
+            else do
+              eliftEither (compact buf (cast used) (cast (n - used)))
+              feed s buf scratch sink (n - used)
 
 ||| Read one fragment, publish it, then await buffer ownership again.
 ||| A blocked write does not prevent this worker from reading.
@@ -129,23 +136,27 @@ readLoop : Has HTTP2Error es => Transport e es -> WireBuffer
         -> Async e es ()
 readLoop transport buf post released = do
   n <- transport.readSome buf
-  if n == 0 then throw PeerEOF
-  else if n > 16384 then throw (InvalidReadCount n)
-  else do
-    post (Input n)
-    released
-    readLoop transport buf post released
+  if n == 0
+    then throw PeerEOF
+    else if n > 16384
+      then throw (InvalidReadCount n)
+      else do
+        post (Input n)
+        released
+        readLoop transport buf post released
 
 ||| Transmit an entire serialized fragment, preserving its unsent suffix.
 |||
 writeAll : Has HTTP2Error es => Transport e es -> WireBuffer
         -> Bits64 -> Bits64 -> Async e es ()
 writeAll transport buf off remaining =
-  if remaining == 0 then pure ()
-  else do
-    n <- transport.writeSome buf off remaining
-    if n == 0 || n > remaining then throw (InvalidWriteCount n remaining)
-    else writeAll transport buf (off + n) (remaining - n)
+  if remaining == 0
+    then pure ()
+    else do
+      n <- transport.writeSome buf off remaining
+      if n == 0 || n > remaining
+        then throw (InvalidWriteCount n remaining)
+        else writeAll transport buf (off + n) (remaining - n)
 
 ||| Serialize transport writes independently of native session operations.
 ||| Acknowledge the buffer only after its complete prefix was accepted.
@@ -183,18 +194,20 @@ offer : Has NGHTTP2Error es => Has HTTP2Error es
      -> EventSink -> Channels role e es -> OwnerState
      -> Async e es OwnerState
 offer s wire scratch sink channels state =
-  if state.busy then pure state
-  else do
-    n <- nghttp2 (send s wire 16384)
-    drain s scratch sink
-    if n == 0 then do
-      case state.pending of
-        Nothing => pure ()
-        Just reply => lift1 (putOnce1 reply (Right ()))
-      pure (MkOwnerState False Nothing)
+  if state.busy
+    then pure state
     else do
-      channels.writeNext n
-      pure (MkOwnerState True state.pending)
+      n <- nghttp2 (send s wire 16384)
+      drain s scratch sink
+      if n == 0
+        then do
+          case state.pending of
+            Nothing => pure ()
+            Just reply => lift1 (putOnce1 reply (Right ()))
+          pure (MkOwnerState False Nothing)
+        else do
+          channels.writeNext n
+          pure (MkOwnerState True state.pending)
 
 ||| Apply one inbox message and return the new owner state.
 ||| Command completions do not suspend the owner.

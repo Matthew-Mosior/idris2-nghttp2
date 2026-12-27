@@ -1,6 +1,8 @@
 module Network.HTTP2.Internal.Buffer
 
 import Data.C.Array
+import Data.C.Deref
+import Data.C.SizeOf
 import Data.Fin
 import Data.Linear.Ref1
 import IO.Async

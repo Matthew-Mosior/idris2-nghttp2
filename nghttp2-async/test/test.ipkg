@@ -11,4 +11,4 @@ depends    = base
            , elin
 main       = Main
 executable = nghttp2-async-test
-postbuild  = "make -C ../../nghttp2/support async-test-install"
+postbuild  = "make -C ../../nghttp2/support nghttp2-async-test-install"

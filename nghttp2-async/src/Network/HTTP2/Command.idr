@@ -8,6 +8,7 @@ import System.NGHTTP2.Session
 import Data.C.Array
 import Data.Vect
 import Data.Linear.Ref1
+import Network.HTTP2.Error
 import Network.HTTP2.Internal.Buffer
 
 %default covering

@@ -8,7 +8,7 @@ import IO.Async
 ||| The fixed plaintext fragment capacity shared with the native binding.
 |||
 public export
-WireBuffer : Type
+0 WireBuffer : Type
 WireBuffer = CArrayS World 16384 Bits8
 
 ||| An already connected, exclusive, full-duplex byte transport.
