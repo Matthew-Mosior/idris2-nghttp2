@@ -1,22 +1,25 @@
+PACK ?= pack
+
 .PHONY: all nghttp2-async test test-c test-nghttp2-async clean
 
 all:
-	$(MAKE) -C nghttp2 all
+	cd nghttp2 && $(PACK) build nghttp2.ipkg
 
 nghttp2-async:
-	$(MAKE) -C nghttp2-async all
+	cd nghttp2-async && $(PACK) build nghttp2-async.ipkg
 
 test: test-c
-	$(MAKE) -C nghttp2 test
-	$(MAKE) -C nghttp2-async test
+	cd nghttp2 && $(PACK) test nghttp2
+	cd nghttp2-async && $(PACK) test nghttp2-async
 
 test-nghttp2-async:
-	$(MAKE) -C nghttp2-async test
+	cd nghttp2-async && $(PACK) test nghttp2-async
 
 test-c:
-	$(MAKE) -C nghttp2 test-c
+	$(MAKE) -C nghttp2/support test-c
 
 clean:
-	$(MAKE) -C nghttp2 clean
-	$(MAKE) -C nghttp2-async clean
+	$(MAKE) -C nghttp2/support clean
 	rm -rf build
+	rm -rf nghttp2/build nghttp2/test/build
+	rm -rf nghttp2-async/build nghttp2-async/test/build

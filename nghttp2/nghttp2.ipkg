@@ -19,6 +19,3 @@ modules     = System.NGHTTP2
             , System.NGHTTP2.Session
             , System.NGHTTP2.Internal.Resource
             , System.NGHTTP2.Prim
-
-prebuild    = "make -C support"
-postinstall = "make -C support install"

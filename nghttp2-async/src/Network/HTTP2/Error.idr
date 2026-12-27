@@ -17,6 +17,11 @@ data HTTP2Error
   | InvalidBufferRange
   | EventCopyMismatch
   | FlushInProgress
+  | DispatcherClosed
+  | DispatchCapacityExceeded
+  | StreamQueueFull Int32
+  | UnknownDispatchedStream Int32
+  | StreamNotDrained Int32
 
 ||| Render driver errors without exposing payload contents.
 |||
@@ -34,3 +39,8 @@ Show HTTP2Error where
   show InvalidBufferRange = "Invalid HTTP/2 buffer range"
   show EventCopyMismatch = "HTTP/2 event payload length mismatch"
   show FlushInProgress = "HTTP/2 flush already pending"
+  show DispatcherClosed = "HTTP/2 stream dispatcher is closed"
+  show DispatchCapacityExceeded = "HTTP/2 stream capacity exceeded"
+  show (StreamQueueFull sid) = "HTTP/2 stream queue full: " ++ show sid
+  show (UnknownDispatchedStream sid) = "Unknown HTTP/2 stream: " ++ show sid
+  show (StreamNotDrained sid) = "HTTP/2 stream not drained: " ++ show sid

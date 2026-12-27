@@ -198,6 +198,249 @@ closedHandle = do
     Left (There (Here DriverClosed)) => pure ()
     _ => throw InvalidState
 
+||| Construct a synthetic owned event without foreign allocations.
+|||
+synthetic : Int32 -> EventKind -> FrameType -> List Bits8 -> OwnedEvent
+synthetic sid kind frame bytes =
+  MkOwnedEvent (MkEvent kind sid frame 0 0 0 (cast (length bytes)) 0) bytes []
+
+||| Require exactly one queued event of the specified stream and payload.
+|||
+expectEvent : Dispatcher role -> StreamId -> List Bits8 -> TestAsync ()
+expectEvent d sid bytes = do
+  event <- nextStreamEvent d sid
+  case event of
+    Just ev => ensure (ev.metadata.stream == sid.streamId && ev.first == bytes)
+    Nothing => throw InvalidState
+
+||| Check per-stream ordering, event and byte limits, and release semantics.
+|||
+dispatchChecks : TestAsync ()
+dispatchChecks = withDispatcher Server (MkDispatchLimits 2 3 3) $ \d => do
+  let send : EventSink
+      send = dispatchEvent d discard
+  eliftEither (send (synthetic 1 BeginHeaders HeadersFrame []))
+  eliftEither (send (synthetic 3 BeginHeaders HeadersFrame []))
+  a <- acceptStream d
+  b <- acceptStream d
+  ensure (a.streamId == 1 && b.streamId == 3)
+  refused <- lift1 (send (synthetic 5 BeginHeaders HeadersFrame []))
+  case refused of
+    Left DispatchCapacityExceeded => pure ()
+    _ => throw InvalidState
+  eliftEither (send (synthetic 1 DataChunk DataFrame [1,2,3]))
+  tooManyBytes <- lift1 (send (synthetic 1 DataChunk DataFrame [4]))
+  case tooManyBytes of
+    Left (StreamQueueFull 1) => pure ()
+    _ => throw InvalidState
+  eliftEither (send (synthetic 1 StreamEnded DataFrame []))
+  late <- lift1 (send (synthetic 1 DataChunk DataFrame []))
+  -- Post-terminal callbacks are control events, not new queue entries.
+  case late of
+    Right () => pure ()
+    _ => throw InvalidState
+  eliftEither (send (synthetic 3 DataChunk DataFrame [9]))
+  eliftEither (send (synthetic 3 DataChunk DataFrame [8]))
+  tooManyEvents <- lift1 (send (synthetic 3 DataChunk DataFrame []))
+  case tooManyEvents of
+    Left (StreamQueueFull 3) => pure ()
+    _ => throw InvalidState
+  early <- attempt (the (TestAsync ()) (releaseStream d a))
+  case early of
+    Left (There (Here (StreamNotDrained 1))) => pure ()
+    _ => throw InvalidState
+  -- Stream 3 makes progress even though stream 1 is full.
+  expectEvent d b []
+  expectEvent d b [9]
+  expectEvent d b [8]
+  expectEvent d a []
+  expectEvent d a [1,2,3]
+  terminal <- nextStreamEvent d a
+  case terminal of
+    Just ev => case ev.metadata.kind of
+      StreamEnded => pure ()
+      _ => throw InvalidState
+    Nothing => throw InvalidState
+  end <- nextStreamEvent d a
+  case end of
+    Nothing => pure ()
+    Just _ => throw InvalidState
+  releaseStream d a
+  eliftEither (send (synthetic 5 BeginHeaders HeadersFrame []))
+  fresh <- acceptStream d
+  ensure (fresh.streamId == 5)
+
+||| A waiter may be scheduled before or after its event is published.
+||| Either ordering must deliver the same event without a lost wakeup.
+|||
+dispatchWake : TestAsync ()
+dispatchWake = withDispatcher Server defaultDispatchLimits $ \d => do
+  bracket (start (the (TestAsync StreamId) (acceptStream d)))
+    (\f => do
+      eliftEither (dispatchEvent d discard (synthetic 1 BeginHeaders HeadersFrame []))
+      result <- join f
+      case result of
+        Succeeded sid => ensure (sid.streamId == 1)
+        _ => throw InvalidState)
+    (\f => do
+      cancel f
+      _ <- join f
+      pure ())
+  expectEvent d (MkStreamId 1) []
+  bracket (start (the (TestAsync (Maybe OwnedEvent)) (nextStreamEvent d (MkStreamId 1))))
+    (\f => do
+      eliftEither (dispatchEvent d discard (synthetic 1 DataChunk DataFrame [7]))
+      result <- join f
+      case result of
+        Succeeded (Just ev) => ensure (ev.first == [7])
+        _ => throw InvalidState)
+    (\f => do
+      cancel f
+      _ <- join f
+      pure ())
+
+||| Cancel a suspended stream reader without canceling the dispatcher.
+|||
+dispatchCanceledReader : TestAsync ()
+dispatchCanceledReader = withDispatcher Server defaultDispatchLimits $ \d => do
+  eliftEither (dispatchEvent d discard (synthetic 1 BeginHeaders HeadersFrame []))
+  sid <- acceptStream d
+  expectEvent d sid []
+  bracket (start (the (TestAsync (Maybe OwnedEvent)) (nextStreamEvent d sid)))
+    (\f => do
+      cancel f
+      result <- join f
+      case result of
+        Canceled => pure ()
+        _ => throw InvalidState)
+    (\f => do
+      cancel f
+      _ <- join f
+      pure ())
+  eliftEither (dispatchEvent d discard (synthetic 1 DataChunk DataFrame [8]))
+  expectEvent d sid [8]
+
+||| Escaped dispatcher handles fail after scope cleanup.
+|||
+dispatchClosed : TestAsync ()
+dispatchClosed = do
+  escaped <- withDispatcher Server defaultDispatchLimits pure
+  result <- attempt (the (TestAsync StreamId) (acceptStream escaped))
+  case result of
+    Left (There (Here DispatcherClosed)) => pure ()
+    _ => throw InvalidState
+
+||| Wait for the complete initial request header block.
+|||
+readRequest : Dispatcher Server -> StreamId -> TestAsync ()
+readRequest d sid = do
+  event <- nextStreamEvent d sid
+  case event of
+    Just ev => case (ev.metadata.kind, ev.metadata.frame) of
+      (FrameReceived, HeadersFrame) => pure ()
+      (StreamEnded, _) => throw InvalidState
+      _ => readRequest d sid
+    Nothing => throw InvalidState
+
+||| Consume a response in native order until its terminal event.
+|||
+readResponse : Dispatcher Client -> StreamId -> List Bits8
+            -> TestAsync (List Bits8)
+readResponse d sid acc = do
+  event <- nextStreamEvent d sid
+  case event of
+    Just ev => case ev.metadata.kind of
+      DataChunk => readResponse d sid (acc ++ ev.first)
+      StreamEnded => do
+        ensure (ev.metadata.code == 0)
+        end <- nextStreamEvent d sid
+        case end of
+          Nothing => pure acc
+          Just _ => throw InvalidState
+      _ => readResponse d sid acc
+    Nothing => throw InvalidState
+
+||| Observe an RST_STREAM CANCEL without losing the other streams.
+|||
+readCanceled : Dispatcher role -> StreamId -> TestAsync ()
+readCanceled d sid = do
+  event <- nextStreamEvent d sid
+  case event of
+    Just ev => case ev.metadata.kind of
+      StreamEnded => do
+        ensure (ev.metadata.code == 8)
+        end <- nextStreamEvent d sid
+        case end of
+          Nothing => releaseStream d sid
+          Just _ => throw InvalidState
+      _ => readCanceled d sid
+    Nothing => throw InvalidState
+
+||| Process two requests in reverse response order and observe a third reset.
+|||
+muxServer : Transport Poll [NGHTTP2Error, HTTP2Error] -> TestAsync ()
+muxServer transport =
+  withMultiplexedDriver Server transport defaultDispatchLimits discard $ \c,d => do
+    a <- acceptStream d
+    b <- acceptStream d
+    stopped <- acceptStream d
+    readRequest d a
+    readRequest d b
+    readRequest d stopped
+    readCanceled d stopped
+    command c (Respond b [header ":status" "200"] StreamingBody)
+    command c (WriteData b [4,5,6] EndStream)
+    flush c
+    command c (Respond a [header ":status" "200"] StreamingBody)
+    command c (WriteData a [1,2,3] EndStream)
+    flush c
+
+||| Read the first response before the second without blocking the owner.
+|||
+muxClient : Transport Poll [NGHTTP2Error, HTTP2Error] -> TestAsync ()
+muxClient transport =
+  withMultiplexedDriver Client transport defaultDispatchLimits discard $ \c,d => do
+    let headers = [header ":method" "GET", header ":scheme" "http",
+                   header ":authority" "localhost", header ":path" "/"]
+    a <- openStream c d headers NoBody
+    b <- openStream c d headers NoBody
+    stopped <- openStream c d headers NoBody
+    ensure (a.streamId /= b.streamId && b.streamId /= stopped.streamId)
+    flush c
+    cancelStream c stopped
+    flush c
+    readCanceled d stopped
+    first <- readResponse d a []
+    second <- readResponse d b []
+    ensure (first == [1,2,3] && second == [4,5,6])
+    command c (ConsumeConnection 6)
+    releaseStream d a
+    releaseStream d b
+
+||| Supervise the multiplexed client and server over short-write transports.
+|||
+muxRoundTrip : TestAsync ()
+muxRoundTrip = do
+  (c,s) <- memoryPair
+  done <- bqueueOf (Outcome [NGHTTP2Error, HTTP2Error] ()) 2
+  bracket
+    (start (guaranteeCase (muxClient c) (enqueue done)))
+    (\_ => bracket
+      (start (guaranteeCase (muxServer s) (enqueue done)))
+      (\_ => do
+        first <- dequeue done
+        recover first
+        second <- dequeue done
+        recover second)
+      (\f => do
+        cancel f
+        _ <- join f
+        pure ()))
+    (\f => do
+      cancel f
+      _ <- join f
+      pure ())
+
 ||| Run the asynchronous HTTP/2 tests through the POSIX event loop.
 |||
 main : IO ()
@@ -206,7 +449,12 @@ main = simpleApp $ do
     roundTrip
     zeroWrite
     badRead
-    closedHandle))
+    closedHandle
+    dispatchChecks
+    dispatchWake
+    dispatchCanceledReader
+    dispatchClosed
+    muxRoundTrip))
   case result of
     Right () => liftIO (putStrLn "PASS: nghttp2 asynchronous driver tests")
     Left (Here e) => liftIO (putStrLn ("FAIL: " ++ show e) >> exitFailure)
