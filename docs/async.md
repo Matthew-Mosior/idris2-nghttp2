@@ -156,5 +156,3 @@ caps each transport write to seven bytes. The tests exercise initial
 SETTINGS, request/response, DATA and trailers, partial writes, typed
 command rejection, zero-progress writes, oversized read counts and
 escaped connection handles.
-
-See validation.md for execution status.

@@ -270,6 +270,4 @@ Asynchronous tests use a bounded in-memory transport with deliberately
 short writes, HTTP/2 headers, DATA and trailers. They also check command
 rejection, invalid transport progress and escaped handle rejection.
 
-See [validation](docs/validation.md) for the checks actually executed.
-
 [nghttp2]: https://nghttp2.org/
