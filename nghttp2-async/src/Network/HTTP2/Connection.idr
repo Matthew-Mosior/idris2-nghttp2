@@ -14,7 +14,6 @@ import Network.HTTP2.Transport
 import System.NGHTTP2.Session
 
 %default covering
-%logging 1
 
 ||| The session owner's inbox.
 ||| Input transfers temporary access to the reader's fixed buffer.
@@ -78,8 +77,9 @@ flush c@(MkConnection _ post) = do
 
 ||| Copy a single native event slice before releasing the queue head.
 |||
-copyPart : Has NGHTTP2Error es => Has HTTP2Error es
-        => Session role -> CArrayS World 65536 Bits8 -> EventPart
+copyPart : {scratchSize : Nat} -> Has NGHTTP2Error es
+        => Has HTTP2Error es
+        => Session role -> CArrayS World scratchSize Bits8 -> EventPart
         -> Bits32 -> Async e es (List Bits8)
 copyPart s buf part expected =
   if expected == 0
@@ -93,8 +93,9 @@ copyPart s buf part expected =
 ||| Drain copied native events without awaiting any application queue.
 ||| The synchronous sink can route them into separately bounded storage.
 |||
-drain : Has NGHTTP2Error es => Has HTTP2Error es
-     => Session role -> CArrayS World 65536 Bits8 -> EventSink
+drain : {scratchSize : Nat} -> Has NGHTTP2Error es
+     => Has HTTP2Error es
+     => Session role -> CArrayS World scratchSize Bits8 -> EventSink
      -> Async e es ()
 drain s buf sink = do
   next <- nghttp2 (peekEvent s)
@@ -110,8 +111,9 @@ drain s buf sink = do
 ||| Consume a reader fragment, compacting any unconsumed suffix.
 ||| Zero progress on nonempty input cannot be retried indefinitely.
 |||
-feed : Has NGHTTP2Error es => Has HTTP2Error es
-    => Session role -> WireBuffer -> CArrayS World 65536 Bits8
+feed : {scratchSize : Nat} -> Has NGHTTP2Error es
+    => Has HTTP2Error es
+    => Session role -> WireBuffer -> CArrayS World scratchSize Bits8
     -> EventSink -> Bits64 -> Async e es ()
 feed s buf scratch sink n =
   if n == 0
@@ -189,8 +191,9 @@ record Channels (role : Role) (e : Type) (es : List Type) where
 ||| Produce at most one output fragment if the writer owns no prefix.
 ||| Never await an application queue or another transport operation here.
 |||
-offer : Has NGHTTP2Error es => Has HTTP2Error es
-     => Session role -> WireBuffer -> CArrayS World 65536 Bits8
+offer : {scratchSize : Nat} -> Has NGHTTP2Error es
+     => Has HTTP2Error es
+     => Session role -> WireBuffer -> CArrayS World scratchSize Bits8
      -> EventSink -> Channels role e es -> OwnerState
      -> Async e es OwnerState
 offer s wire scratch sink channels state =
@@ -212,9 +215,10 @@ offer s wire scratch sink channels state =
 ||| Apply one inbox message and return the new owner state.
 ||| Command completions do not suspend the owner.
 |||
-handleMessage : Has NGHTTP2Error es => Has HTTP2Error es
+handleMessage : {scratchSize : Nat} -> Has NGHTTP2Error es
+      => Has HTTP2Error es
       => Session role -> WireBuffer -> WireBuffer
-      -> CArrayS World 65536 Bits8 -> EventSink
+      -> CArrayS World scratchSize Bits8 -> EventSink
       -> Channels role e es -> OwnerState -> Message role
       -> Async e es OwnerState
 handleMessage s input cmdBuf scratch sink channels state (Input n) = do
@@ -238,9 +242,10 @@ handleMessage s input cmdBuf scratch sink channels state (Flush reply) =
 ||| The sole native session owner.
 ||| Try serialization once per inbox turn to avoid deferred-output spinning.
 |||
-ownerLoop : Has NGHTTP2Error es => Has HTTP2Error es
+ownerLoop : {scratchSize : Nat} -> Has NGHTTP2Error es
+         => Has HTTP2Error es
          => Session role -> WireBuffer -> WireBuffer -> WireBuffer
-         -> CArrayS World 65536 Bits8 -> EventSink -> Channels role e es
+         -> CArrayS World scratchSize Bits8 -> EventSink -> Channels role e es
          -> OwnerState -> Async e es ()
 ownerLoop s input output cmdBuf scratch sink channels state = do
   ready <- offer s output scratch sink channels state
@@ -261,13 +266,23 @@ workerResult : Has HTTP2Error es => Outcome es () -> Async e es a
 workerResult (Error err) = fail err
 workerResult _ = throw WorkerStopped
 
+||| Scope one child fiber, always cancelling and joining it before exit.
+|||
+withDriverChild : Async e es b -> Async e es a -> Async e es a
+withDriverChild child use =
+  bracket (start child) (\_ => use) (\f => do
+    cancel f
+    _ <- join f
+    pure ())
+
 ||| Start one reader, one writer, and one native session owner.
 ||| The first worker error terminates the complete structured scope.
 ||| Its completion queue has room for all four child finalizers.
 |||
-supervise : Has NGHTTP2Error es => Has HTTP2Error es
+supervise : {scratchSize : Nat} -> Has NGHTTP2Error es
+         => Has HTTP2Error es
          => Session role -> Transport e es -> WireBuffer -> WireBuffer
-         -> WireBuffer -> CArrayS World 65536 Bits8 -> EventSink
+         -> WireBuffer -> CArrayS World scratchSize Bits8 -> EventSink
          -> (Connection role e es -> Async e es a) -> Async e es a
 supervise s transport input output cmdBuf scratch sink use = do
   inbox <- bqueueOf (Message role) 16
@@ -280,44 +295,34 @@ supervise s transport input output cmdBuf scratch sink use = do
     (lift1 (ref1 True))
     (\live => do
       let c : Connection role e es = MkConnection live (enqueue inbox)
-      bracket
-        (start (guaranteeCase
-          (readLoop transport input (enqueue inbox) (dequeue released))
-          (enqueue done . Right)))
-        (\_ => bracket
-          (start (guaranteeCase
+      let reader : Async e es () = guaranteeCase
+            (readLoop transport input (enqueue inbox) (dequeue released))
+            (enqueue done . Right)
+      let writer : Async e es () = guaranteeCase
             (writeLoop transport output (dequeue outbound) (enqueue inbox))
-            (enqueue done . Right)))
-          (\_ => bracket
-            (start (guaranteeCase
-              (ownerLoop s input output cmdBuf scratch sink channels
-                         (MkOwnerState False Nothing))
-              (enqueue done . Right)))
-            (\_ => bracket
-              (start (guaranteeCase (use c) (enqueue done . Left)))
-              (\_ => do
-                result <- dequeue done
-                lift1 (write1 live False)
-                case result of
-                  Left app => appResult app
-                  Right worker => workerResult worker)
-              (\f => do
-                cancel f
-                _ <- join f
-                pure ()))
-            (\f => do
-              cancel f
-              _ <- join f
-              pure ()))
-          (\f => do
-            cancel f
-            _ <- join f
-            pure ()))
-        (\f => do
-          cancel f
-          _ <- join f
-          pure ()))
+            (enqueue done . Right)
+      let owner : Async e es () = guaranteeCase
+            (ownerLoop s input output cmdBuf scratch sink channels
+                       (MkOwnerState False Nothing))
+            (enqueue done . Right)
+      let application : Async e es a = guaranteeCase
+            (use c) (enqueue done . Left)
+      withDriverChild reader $
+        withDriverChild writer $
+          withDriverChild owner $
+            withDriverChild application $ do
+              result <- dequeue done
+              lift1 (write1 live False)
+              case result of
+                Left app => appResult app
+                Right worker => workerResult worker)
     (\live => lift1 (write1 live False))
+
+||| Allocate one fixed-size wire buffer with deterministic scrubbing.
+|||
+withWireBuffer : Has HTTP2Error es
+              => (WireBuffer -> Async e es a) -> Async e es a
+withWireBuffer use = withBuffer 16384 use
 
 ||| Run a single-owner HTTP/2 session on a connected byte transport.
 ||| The event sink must return immediately, without waiting for commands.
@@ -332,8 +337,8 @@ withDriver : Has NGHTTP2Error es => Has HTTP2Error es
           -> (Connection role e es -> Async e es a) -> Async e es a
 withDriver role transport sink use =
   withSessionM role $ \s =>
-    withBuffer 16384 $ \input =>
-      withBuffer 16384 $ \output =>
-        withBuffer 16384 $ \cmdBuf =>
+    withWireBuffer $ \input =>
+      withWireBuffer $ \output =>
+        withWireBuffer $ \cmdBuf =>
           withBuffer 65536 $ \scratch =>
             supervise s transport input output cmdBuf scratch sink use
