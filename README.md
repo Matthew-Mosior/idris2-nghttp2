@@ -26,9 +26,10 @@ idris2-nghttp2/
 │   │   └── test.ipkg
 │   ├── Makefile
 │   └── nghttp2.ipkg
-├── async/
+├── nghttp2-async/
 │   ├── build/
 │   ├── src/
+│   ├── support/
 │   ├── test/
 │   │   ├── build/
 │   │   ├── src/
@@ -71,8 +72,10 @@ pack build
 ```
 
 The native library is built in `nghttp2/support/`. The installation hook copies
-it into the installed Idris2 package. The test package copies it into
-its Chez executable application directory.
+it into the installed Idris2 package. Each test package uses its own
+`support/Makefile` to copy the shared library into its Chez executable
+application directory. The asynchronous package reuses the native shim
+from `nghttp2/support/` and does not build a separate C shim.
 
 The library uses `cptr`, `ref1` and `elin`. Use a Pack collection
 containing the current `cptr` array unwrapping API.
@@ -193,7 +196,7 @@ bounds, flow control and body/trailer state transitions.
 From the repository root, build the companion package with:
 
 ```sh
-cd async
+cd nghttp2-async
 pack build
 ```
 
@@ -243,14 +246,14 @@ Or build and test each package independently:
 
 ```sh
 (cd nghttp2 && pack build && pack test nghttp2)
-(cd async && pack build && pack test nghttp2-async)
+(cd nghttp2-async && pack build && pack test nghttp2-async)
 ```
 
 To rebuild just a test executable using its own package file:
 
 ```sh
 (cd nghttp2/test && pack cleanbuild)
-(cd async/test && pack cleanbuild)
+(cd nghttp2-async/test && pack cleanbuild)
 ```
 
 The native C tests remain in `nghttp2/test/`. Run them separately with

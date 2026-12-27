@@ -146,7 +146,7 @@ after the dependency API is verified.
 ## Testing
 
 ```sh
-cd async
+cd nghttp2-async
 pack build
 pack test nghttp2-async
 ```

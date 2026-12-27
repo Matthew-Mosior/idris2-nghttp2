@@ -27,7 +27,7 @@ LDLIBS += $(NGHTTP2_LIBS)
 
 LIB = $(TARGET).$(EXT)
 
-.PHONY: all check-version install test-install nghttp2-async-test-install clean test-c
+.PHONY: all check-version install test-install clean test-c
 
 all: $(LIB)
 
@@ -48,10 +48,6 @@ install: all
 test-install: all
 	mkdir -p ../test/build/exec/nghttp2-test_app
 	install $(LIB) ../test/build/exec/nghttp2-test_app/
-
-nghttp2-async-test-install: all
-	mkdir -p ../../nghttp2-async/test/build/exec/nghttp2-async-test_app
-	install $(LIB) ../../nghttp2-async/test/build/exec/nghttp2-async-test_app/
 
 .native/test: ../test/test.c nghttp2-idris.c nghttp2-idris.h Makefile | check-version
 	mkdir -p .native
