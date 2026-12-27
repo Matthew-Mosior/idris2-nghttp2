@@ -1,6 +1,7 @@
 module Network.HTTP2.Event
 
 import public System.NGHTTP2.Frame
+import public System.NGHTTP2.Stream
 import Data.Linear.Ref1
 import Network.HTTP2.Error
 
@@ -25,3 +26,17 @@ record OwnedEvent where
 public export
 0 EventSink : Type
 EventSink = OwnedEvent -> F1 World (Either HTTP2Error ())
+
+||| Commands returned by a synchronous event sink for immediate owner execution.
+||| The actions never enter the application's bounded command mailbox.
+|||
+public export
+data OwnerAction
+  = ReturnConnectionCredit Bits64
+  | ResetOwnerStream StreamId StreamError
+
+||| A sink that can return bounded native actions after routing an event.
+|||
+public export
+0 ActionSink : Type
+ActionSink = OwnedEvent -> F1 World (Either HTTP2Error (List OwnerAction))

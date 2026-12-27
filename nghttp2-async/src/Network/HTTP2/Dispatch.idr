@@ -4,6 +4,7 @@ import Data.Linear.Deferred
 import Data.Linear.ELift1
 import Data.Linear.Ref1
 import IO.Async
+import IO.Async.BQueue
 import Network.HTTP2.Command
 import Network.HTTP2.Connection
 import Network.HTTP2.Error
@@ -40,6 +41,11 @@ record Slot where
   back : List OwnedEvent
   count : Nat
   bytes : Nat
+  leased : Bool
+  fault : Maybe HTTP2Error
+  credit : Bits64
+  resetPending : Bool
+  working : Bool
 
 ||| An atomic snapshot and its broadcast change notification.
 |||
@@ -179,13 +185,13 @@ appendEvent limits slot ev =
    in if slot.count >= limits.maxEventsPerStream ||
          slot.bytes + n > limits.maxBytesPerStream
         then Left (StreamQueueFull slot.sid)
-        else Right (MkSlot slot.sid slot.accepted (terminal ev)
-                     slot.front (ev :: slot.back) (S slot.count) (slot.bytes + n))
+        else Right ({ended := terminal ev, back := ev :: slot.back,
+                     count := S slot.count, bytes := slot.bytes + n} slot)
 
 ||| Create a new empty stream entry.
 |||
 emptySlot : Role -> Int32 -> Slot
-emptySlot role sid = MkSlot sid (alreadyAccepted role) False [] [] 0 0
+emptySlot role sid = MkSlot sid (alreadyAccepted role) False [] [] 0 0 False Nothing 0 False False
 
 ||| Route one event in a pure, retryable CAS transition.
 ||| Unknown non-opening frames and late notifications go to the control sink.
@@ -373,3 +379,398 @@ export
 cancelStream : Has HTTP2Error es => Has NGHTTP2Error es
             => Connection role e es -> StreamId -> Async e es ()
 cancelStream c sid = command c (Reset sid System.NGHTTP2.Stream.Cancel)
+
+||| A dispatcher that owns DATA credit and stream overload recovery.
+||| Its enclosed manual dispatcher cannot escape through the managed API.
+|||
+export
+data ManagedDispatcher : Role -> Type where
+  MkManaged : Dispatcher role -> ManagedDispatcher role
+
+||| Count only DATA bytes, not headers or frame metadata.
+|||
+dataSize : OwnedEvent -> Bits64
+dataSize ev = case ev.metadata.kind of
+  DataChunk => cast (length ev.first)
+  _ => 0
+
+||| Credit from queued DATA, excluding any event leased to a handler.
+|||
+queuedCredit : Slot -> Bits64
+queuedCredit slot =
+  sum (map dataSize slot.front) + sum (map dataSize slot.back)
+
+||| Discard all queued events but retain active leases and existing credit.
+|||
+clearQueue : Slot -> Slot
+clearQueue slot = {front := [], back := [], count := 0, bytes := 0} slot
+
+||| Return connection credit for discarded DATA without reviving its stream.
+|||
+discardCredit : Bits64 -> List OwnerAction
+discardCredit 0 = []
+discardCredit n = [ReturnConnectionCredit n]
+
+||| Only initial header categories may create unregistered stream entries.
+||| nghttp2 reports category 0 for requests and 1 for initial responses.
+||| Subsequent header blocks must not resurrect an already refused stream.
+|||
+initialHeaders : Role -> OwnedEvent -> Bool
+initialHeaders Server ev = announce ev && ev.metadata.code == 0
+initialHeaders Client ev = announce ev && ev.metadata.code == 1
+
+||| A managed route either delegates a control event or returns owner actions.
+|||
+data ManagedRoute = ControlEvent | Routed (List OwnerAction)
+
+||| Overflow discards queued and incoming DATA and marks the stream failed.
+||| A terminal event closes the slot directly, without sending another reset.
+|||
+overflow : Slot -> OwnedEvent -> (Slot, List OwnerAction)
+overflow slot ev =
+  let failure = StreamQueueFull slot.sid
+      next = {ended := terminal ev, fault := Just failure} (clearQueue slot)
+      reset = if terminal ev then []
+                else [ResetOwnerStream (MkStreamId slot.sid) EnhanceYourCalm]
+   in (next, reset ++ discardCredit (queuedCredit slot + dataSize ev))
+
+||| Route a managed event into one existing slot.
+||| Overloaded or canceled streams drop further DATA with connection credit.
+|||
+routeManagedSlot : DispatchLimits -> Slot -> OwnedEvent -> List Slot
+                -> Change (Either HTTP2Error ManagedRoute)
+routeManagedSlot limits slot ev entries =
+  case slot.fault of
+    Just _ =>
+      let next = {ended := slot.ended || terminal ev,
+                  resetPending := slot.resetPending && not (terminal ev)} slot
+       in Replace (replaceSlot next entries)
+                  (Right (Routed (discardCredit (dataSize ev))))
+    Nothing =>
+      if slot.ended
+        then Keep (Right (Routed (discardCredit (dataSize ev))))
+        else case appendEvent limits slot ev of
+          Right next => Replace (replaceSlot next entries) (Right (Routed []))
+          Left _ =>
+            let (next, actions) = overflow slot ev
+             in Replace (replaceSlot next entries) (Right (Routed actions))
+
+||| Refuse new server streams when the admission table is full.
+||| Unregistered local client admission still fails the driver.
+||| Unknown DATA can belong to a refused stream and must restore connection credit.
+|||
+routeManaged : Role -> DispatchLimits -> OwnedEvent -> DispatchState
+            -> Change (Either HTTP2Error ManagedRoute)
+routeManaged role limits ev st =
+  if st.stopped then Keep (Left DispatcherClosed)
+  else if not (streamTraffic ev) then Keep (Right ControlEvent)
+  else case lookupSlot ev.metadata.stream st.slots of
+    Just slot => routeManagedSlot limits slot ev st.slots
+    Nothing =>
+      if initialHeaders role ev || clientEnd role ev
+        then if length st.slots >= limits.maxStreams
+          then case role of
+            Client => Keep (Left DispatchCapacityExceeded)
+            Server => Keep (Right (Routed
+              [ResetOwnerStream (MkStreamId ev.metadata.stream) RefusedStream]))
+          else
+            let slot = emptySlot role ev.metadata.stream
+             in case appendEvent limits slot ev of
+                  Right next => Replace (st.slots ++ [next]) (Right (Routed []))
+                  Left _ =>
+                    let (next, actions) = overflow slot ev
+                     in Replace (st.slots ++ [next]) (Right (Routed actions))
+        else Keep (Right (Routed (discardCredit (dataSize ev))))
+  where
+    ||| Preserve closure that races registration of a local request.
+    |||
+    clientEnd : Role -> OwnedEvent -> Bool
+    clientEnd Client event = terminal event
+    clientEnd Server _ = False
+
+||| Return immediate overload actions to the session owner.
+|||
+managedSink : Dispatcher role -> EventSink -> ActionSink
+managedSink d@(MkDispatcher role limits _) control ev t =
+  let result # t := transition d (routeManaged role limits ev) t
+   in case result of
+        Left err => Left err # t
+        Right (Routed actions) => Right actions # t
+        Right ControlEvent =>
+          let result # t := control ev t
+           in case result of
+                Left err => Left err # t
+                Right () => Right [] # t
+
+||| Acquire exactly one event lease, excluding concurrent readers of a stream.
+||| Faulted streams report their local error rather than delivering stale DATA.
+|||
+pollLease : StreamId -> DispatchState -> Change (PollResult (Maybe OwnedEvent))
+pollLease sid st =
+  if st.stopped then Keep (Rejected DispatcherClosed)
+  else case lookupSlot sid.streamId st.slots of
+    Nothing => Keep (Rejected (UnknownDispatchedStream sid.streamId))
+    Just slot => case slot.fault of
+      Just err => Keep (Rejected err)
+      Nothing =>
+        if slot.leased then Keep (Rejected (StreamHandlerActive sid.streamId))
+        else case popSlot slot of
+          Nothing =>
+            if slot.ended then Keep (Available Nothing)
+              else Keep (WaitFor st.changed)
+          Just (ev, rest) =>
+            let next = {leased := True, count := minus slot.count 1,
+                        bytes := minus slot.bytes (payloadSize ev)} rest
+             in Replace (replaceSlot next st.slots) (Available (Just ev))
+
+||| Wait only while the queue is empty, using the caller's unmask operation.
+||| The atomic dequeue itself stays inside the masked acquisition.
+|||
+acquireLease : Has HTTP2Error es => Dispatcher role -> StreamId
+            -> (Deferred World () -> Async e es ())
+            -> Async e es (Maybe OwnedEvent)
+acquireLease d sid wait = do
+  result <- lift1 (transition d (pollLease sid))
+  case result of
+    Available ev => pure ev
+    Rejected err => throw err
+    WaitFor changed => do
+      wait changed
+      acquireLease d sid wait
+
+||| On handler failure or cancellation, abandon the rest of this stream.
+||| Preserve the initial fault and never reset a stream twice.
+|||
+abortSlot : Slot -> Slot
+abortSlot slot = case slot.fault of
+  Just _ => slot
+  Nothing =>
+    {fault := Just (ManagedStreamCanceled slot.sid),
+     credit := slot.credit + queuedCredit slot,
+     resetPending := not slot.ended} (clearQueue slot)
+
+||| Publish a credit obligation exactly once when a lease is finalized.
+||| The finalizer never waits on the native owner or on a bounded mailbox.
+|||
+finishLease : StreamId -> OwnedEvent -> Bool -> DispatchState -> Change ()
+finishLease sid ev success st =
+  if st.stopped then Keep ()
+  else case lookupSlot sid.streamId st.slots of
+    Nothing => Keep ()
+    Just slot =>
+      if not slot.leased then Keep ()
+      else
+        let next : Slot
+            next = {leased := False,
+                    credit := slot.credit + dataSize ev} slot
+            final : Slot
+            final = if success then next else abortSlot next
+         in Replace (replaceSlot final st.slots) ()
+
+||| Handle one event and return DATA credit after the callback completes.
+||| Exceptions and cancellation discard the remaining stream and schedule CANCEL.
+||| Waiting for an event is cancelable and does not consume an event on its own.
+||| Nothing denotes a closed, fully drained stream.
+|||
+export
+withStreamEvent : Has HTTP2Error es => ManagedDispatcher role -> StreamId
+               -> (Maybe OwnedEvent -> Async e es a) -> Async e es a
+withStreamEvent (MkManaged d) sid use =
+  bracketFull
+    (\poll => acquireLease d sid (\changed => poll (await changed)))
+    use
+    (\event, outcome => case event of
+      Nothing => pure ()
+      Just ev => lift1 (transition d (finishLease sid ev (succeeded outcome))))
+  where
+    ||| Only a normally completed callback preserves the remainder of the stream.
+    |||
+    succeeded : Outcome es a -> Bool
+    succeeded (Succeeded _) = True
+    succeeded _ = False
+
+||| Pending actions are coalesced by stream instead of stored per DATA chunk.
+|||
+data CreditWork
+  = Credit StreamId Bits64
+  | DiscardedCredit StreamId Bits64
+  | CancelWork StreamId
+
+||| Select one bounded native operation from the stream table.
+|||
+findWork : List Slot -> Maybe (Slot, CreditWork)
+findWork [] = Nothing
+findWork (slot :: rest) =
+  if slot.working then findWork rest
+  else if slot.resetPending
+    then Just ({resetPending := False, working := True} slot,
+               CancelWork (MkStreamId slot.sid))
+    else if slot.credit == 0 then findWork rest
+    else
+      let n = min slot.credit 2147483647
+          sid = MkStreamId slot.sid
+          work = case slot.fault of
+            Nothing => Credit sid n
+            Just _ => DiscardedCredit sid n
+       in Just ({credit := slot.credit - n, working := True} slot, work)
+
+||| Atomically transfer one obligation to the supervised credit worker.
+|||
+pollWork : Int32 -> DispatchState -> Change (PollResult CreditWork)
+pollWork last st =
+  if st.stopped then Keep (Rejected DispatcherClosed)
+  else case findWork (filter (\x => x.sid > last) st.slots ++
+                      filter (\x => x.sid <= last) st.slots) of
+    Nothing => Keep (WaitFor st.changed)
+    Just (slot, work) =>
+      Replace (replaceSlot slot st.slots) (Available work)
+
+||| Mark a native operation complete only after command acknowledgement.
+|||
+completeWork : StreamId -> DispatchState -> Change ()
+completeWork sid st = case lookupSlot sid.streamId st.slots of
+  Nothing => Keep ()
+  Just slot => Replace (replaceSlot ({working := False} slot) st.slots) ()
+
+||| Apply credit or cancellation exclusively through the session owner's mailbox.
+||| If the native command fails the complete driver scope fails.
+|||
+runCreditWork : Has NGHTTP2Error es => Has HTTP2Error es
+             => Connection role e es -> CreditWork -> Async e es StreamId
+runCreditWork c (Credit sid n) = do
+  command c (Consume sid n)
+  pure sid
+runCreditWork c (DiscardedCredit sid n) = do
+  command c (ConsumeConnection n)
+  pure sid
+runCreditWork c (CancelWork sid) = do
+  command c (Reset sid System.NGHTTP2.Stream.Cancel)
+  pure sid
+
+||| The supervised worker drains coalesced, durable credit obligations.
+||| It is canceled only when the managed driver scope terminates.
+|||
+creditLoop : Has NGHTTP2Error es => Has HTTP2Error es
+          => Connection role e es -> Dispatcher role -> Int32 -> Async e es ()
+creditLoop c d last = do
+  result <- lift1 (transition d (pollWork last))
+  case result of
+    Available work => do
+      sid <- runCreditWork c work
+      lift1 (transition d (completeWork sid))
+      creditLoop c d sid.streamId
+    Rejected err => throw err
+    WaitFor changed => do
+      await changed
+      creditLoop c d last
+
+||| Scope a worker or application fiber with structured cancellation.
+|||
+managedChild : Async e es b -> Async e es a -> Async e es a
+managedChild child use =
+  bracket (start child) (\_ => use) (\f => do
+    cancel f
+    _ <- join f
+    pure ())
+
+||| A credit worker failure must not leave the user waiting forever.
+|||
+superviseCredit : Has NGHTTP2Error es => Has HTTP2Error es
+               => Connection role e es -> Dispatcher role
+               -> Async e es a -> Async e es a
+superviseCredit c d use = do
+  done <- bqueueOf (Either (Outcome es a) (Outcome es ())) 2
+  let worker : Async e es () = guaranteeCase (creditLoop c d 0) (enqueue done . Right)
+  let app : Async e es a = guaranteeCase use (enqueue done . Left)
+  managedChild worker $ managedChild app $ do
+    result <- dequeue done
+    case result of
+      Left (Succeeded value) => pure value
+      Left (Error err) => fail err
+      Left Canceled => throw DriverClosed
+      Right (Error err) => fail err
+      Right _ => throw WorkerStopped
+
+||| Run the multiplexed driver with automatic DATA credit and local overload reset.
+||| Do not send manual Consume or ConsumeConnection commands for managed events.
+||| The callback must supervise all stream tasks inside this scope.
+|||
+export
+withManagedDriver : Has NGHTTP2Error es => Has HTTP2Error es
+                 => (role : Role) -> Transport e es -> DispatchLimits -> EventSink
+                 -> (Connection role e es -> ManagedDispatcher role -> Async e es a)
+                 -> Async e es a
+withManagedDriver role transport limits control use =
+  withDispatcher role limits $ \d =>
+    withActionDriver role transport (managedSink d control) $ \c =>
+      superviseCredit c d (use c (MkManaged d))
+
+||| Submit a request to the managed dispatcher.
+||| As with openStream, propagate a local admission failure out of the scope.
+|||
+export
+openManagedStream : Has NGHTTP2Error es => Has HTTP2Error es
+                 => Connection Client e es -> ManagedDispatcher Client
+                 -> List Header -> BodyMode -> Async e es StreamId
+openManagedStream c (MkManaged d) = openStream c d
+
+||| Discover the next managed server stream.
+|||
+export
+acceptManagedStream : Has HTTP2Error es => ManagedDispatcher Server
+                   -> Async e es StreamId
+acceptManagedStream (MkManaged d) = acceptStream d
+
+||| Abandon a stream and schedule its queued DATA credit and reset.
+|||
+abortEntry : StreamId -> DispatchState -> Change (Either HTTP2Error ())
+abortEntry sid st =
+  if st.stopped then Keep (Left DispatcherClosed)
+  else case lookupSlot sid.streamId st.slots of
+    Nothing => Keep (Left (UnknownDispatchedStream sid.streamId))
+    Just slot => Replace (replaceSlot (abortSlot slot) st.slots) (Right ())
+
+||| Abandon a managed stream outside an event callback.
+||| An active lease remains owned by its handler until finalization.
+|||
+export
+abortManagedStream : Has HTTP2Error es => ManagedDispatcher role -> StreamId
+                  -> Async e es ()
+abortManagedStream (MkManaged d) sid =
+  eliftEither (transition d (abortEntry sid))
+
+||| Keep closed entries until all credit obligations have been acknowledged.
+||| A faulted stream can wait for its native reset and closure.
+|||
+pollRelease : StreamId -> DispatchState -> Change (PollResult ())
+pollRelease sid st =
+  if st.stopped then Keep (Rejected DispatcherClosed)
+  else case lookupSlot sid.streamId st.slots of
+    Nothing => Keep (Rejected (UnknownDispatchedStream sid.streamId))
+    Just slot =>
+      if not slot.accepted || slot.count /= 0
+        then Keep (Rejected (StreamNotDrained sid.streamId))
+      else if slot.leased then Keep (Rejected (StreamHandlerActive sid.streamId))
+      else if not slot.ended
+        then case slot.fault of
+          Nothing => Keep (Rejected (StreamNotDrained sid.streamId))
+          Just _ => Keep (WaitFor st.changed)
+      else if slot.credit /= 0 || slot.resetPending || slot.working
+        then Keep (WaitFor st.changed)
+        else Replace (filter (\x => x.sid /= sid.streamId) st.slots)
+                     (Available ())
+
+||| Recover a managed stream's capacity after native closure and credit completion.
+||| For a faulted stream, waits asynchronously for the reset to complete.
+|||
+export
+releaseManagedStream : Has HTTP2Error es => ManagedDispatcher role -> StreamId
+                    -> Async e es ()
+releaseManagedStream m@(MkManaged d) sid = do
+  result <- lift1 (transition d (pollRelease sid))
+  case result of
+    Available () => pure ()
+    Rejected err => throw err
+    WaitFor changed => do
+      await changed
+      releaseManagedStream m sid

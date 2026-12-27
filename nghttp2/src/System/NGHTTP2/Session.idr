@@ -268,7 +268,8 @@ trailersReady s sid = withPtr s
   (\p => flagResult (prim__trailersReady p sid.streamId))
 
 ||| Return stream and connection receive-window credit after consumption.
-||| Call exactly once for each consumed DATA byte on a live stream.
+||| Call exactly once for each consumed DATA byte.
+||| If the native stream has closed, return connection credit only.
 |||
 export
 consume : Session role -> StreamId -> Bits64

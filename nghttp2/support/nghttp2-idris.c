@@ -609,12 +609,15 @@ int32_t idris_h2_trailers_ready(idris_h2_session *s, int32_t stream)
     return b->trailing;
 }
 
-/* Return stream and connection receive-window credit. */
+/* Return receive-window credit, including after native stream closure. */
 int32_t idris_h2_consume(idris_h2_session *s, int32_t stream, uint64_t n)
 {
     int rc = active(s);
     if (rc) return rc;
     if (stream <= 0 || n > INT32_MAX) return IDRIS_H2_INVALID;
+    nghttp2_stream *str = nghttp2_session_find_stream(s->native, stream);
+    if (!str || nghttp2_stream_get_state(str) == NGHTTP2_STREAM_STATE_CLOSED)
+        return nghttp2_session_consume_connection(s->native, (size_t)n);
     return nghttp2_session_consume(s->native, stream, (size_t)n);
 }
 

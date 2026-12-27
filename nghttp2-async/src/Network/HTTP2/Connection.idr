@@ -90,12 +90,29 @@ copyPart s buf part expected =
         then throw EventCopyMismatch
         else eliftEither (readSlice buf 0 (cast n))
 
+||| Execute a bounded sink action on the native owner.
+|||
+runOwnerAction : Has NGHTTP2Error es => Session role -> OwnerAction -> Async e es ()
+runOwnerAction s (ReturnConnectionCredit n) =
+  nghttp2 (consumeConnection s n)
+runOwnerAction s (ResetOwnerStream sid err) =
+  nghttp2 (resetStream s sid err)
+
+||| Apply the sink's bounded list of actions in order.
+|||
+runOwnerActions : Has NGHTTP2Error es => Session role -> List OwnerAction
+               -> Async e es ()
+runOwnerActions _ [] = pure ()
+runOwnerActions s (action :: rest) = do
+  runOwnerAction s action
+  runOwnerActions s rest
+
 ||| Drain copied native events without awaiting any application queue.
 ||| The synchronous sink can route them into separately bounded storage.
 |||
 drain : {scratchSize : Nat} -> Has NGHTTP2Error es
      => Has HTTP2Error es
-     => Session role -> CArrayS World scratchSize Bits8 -> EventSink
+     => Session role -> CArrayS World scratchSize Bits8 -> ActionSink
      -> Async e es ()
 drain s buf sink = do
   next <- nghttp2 (peekEvent s)
@@ -105,7 +122,8 @@ drain s buf sink = do
       a <- copyPart s buf FirstPart ev.firstLength
       b <- copyPart s buf SecondPart ev.secondLength
       nghttp2 (discardEvent s)
-      eliftEither (sink (MkOwnedEvent ev a b))
+      actions <- eliftEither (sink (MkOwnedEvent ev a b))
+      runOwnerActions s actions
       drain s buf sink
 
 ||| Consume a reader fragment, compacting any unconsumed suffix.
@@ -114,7 +132,7 @@ drain s buf sink = do
 feed : {scratchSize : Nat} -> Has NGHTTP2Error es
     => Has HTTP2Error es
     => Session role -> WireBuffer -> CArrayS World scratchSize Bits8
-    -> EventSink -> Bits64 -> Async e es ()
+    -> ActionSink -> Bits64 -> Async e es ()
 feed s buf scratch sink n =
   if n == 0
     then pure ()
@@ -194,7 +212,7 @@ record Channels (role : Role) (e : Type) (es : List Type) where
 offer : {scratchSize : Nat} -> Has NGHTTP2Error es
      => Has HTTP2Error es
      => Session role -> WireBuffer -> CArrayS World scratchSize Bits8
-     -> EventSink -> Channels role e es -> OwnerState
+     -> ActionSink -> Channels role e es -> OwnerState
      -> Async e es OwnerState
 offer s wire scratch sink channels state =
   if state.busy
@@ -218,7 +236,7 @@ offer s wire scratch sink channels state =
 handleMessage : {scratchSize : Nat} -> Has NGHTTP2Error es
       => Has HTTP2Error es
       => Session role -> WireBuffer -> WireBuffer
-      -> CArrayS World scratchSize Bits8 -> EventSink
+      -> CArrayS World scratchSize Bits8 -> ActionSink
       -> Channels role e es -> OwnerState -> Message role
       -> Async e es OwnerState
 handleMessage s input cmdBuf scratch sink channels state (Input n) = do
@@ -245,7 +263,7 @@ handleMessage s input cmdBuf scratch sink channels state (Flush reply) =
 ownerLoop : {scratchSize : Nat} -> Has NGHTTP2Error es
          => Has HTTP2Error es
          => Session role -> WireBuffer -> WireBuffer -> WireBuffer
-         -> CArrayS World scratchSize Bits8 -> EventSink -> Channels role e es
+         -> CArrayS World scratchSize Bits8 -> ActionSink -> Channels role e es
          -> OwnerState -> Async e es ()
 ownerLoop s input output cmdBuf scratch sink channels state = do
   ready <- offer s output scratch sink channels state
@@ -282,7 +300,7 @@ withDriverChild child use =
 supervise : {scratchSize : Nat} -> Has NGHTTP2Error es
          => Has HTTP2Error es
          => Session role -> Transport e es -> WireBuffer -> WireBuffer
-         -> WireBuffer -> CArrayS World scratchSize Bits8 -> EventSink
+         -> WireBuffer -> CArrayS World scratchSize Bits8 -> ActionSink
          -> (Connection role e es -> Async e es a) -> Async e es a
 supervise s transport input output cmdBuf scratch sink use = do
   inbox <- bqueueOf (Message role) 16
@@ -332,13 +350,30 @@ withWireBuffer use = withBuffer 16384 use
 ||| The caller must close the underlying transport outside this scope.
 |||
 export
-withDriver : Has NGHTTP2Error es => Has HTTP2Error es
-          => (role : Role) -> Transport e es -> EventSink
-          -> (Connection role e es -> Async e es a) -> Async e es a
-withDriver role transport sink use =
+withActionDriver : Has NGHTTP2Error es => Has HTTP2Error es
+                => (role : Role) -> Transport e es -> ActionSink
+                -> (Connection role e es -> Async e es a) -> Async e es a
+withActionDriver role transport sink use =
   withSessionM role $ \s =>
     withWireBuffer $ \input =>
       withWireBuffer $ \output =>
         withWireBuffer $ \cmdBuf =>
           withBuffer 65536 $ \scratch =>
             supervise s transport input output cmdBuf scratch sink use
+
+||| Adapt the original event sink without requesting any native actions.
+|||
+plainSink : EventSink -> ActionSink
+plainSink sink ev t =
+  let result # t := sink ev t
+   in case result of
+        Left err => Left err # t
+        Right () => Right [] # t
+
+||| Run the original driver with explicit, application-managed DATA credit.
+|||
+export
+withDriver : Has NGHTTP2Error es => Has HTTP2Error es
+          => (role : Role) -> Transport e es -> EventSink
+          -> (Connection role e es -> Async e es a) -> Async e es a
+withDriver role transport sink = withActionDriver role transport (plainSink sink)

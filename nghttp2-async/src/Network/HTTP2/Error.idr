@@ -22,6 +22,8 @@ data HTTP2Error
   | StreamQueueFull Int32
   | UnknownDispatchedStream Int32
   | StreamNotDrained Int32
+  | StreamHandlerActive Int32
+  | ManagedStreamCanceled Int32
 
 ||| Render driver errors without exposing payload contents.
 |||
@@ -44,3 +46,5 @@ Show HTTP2Error where
   show (StreamQueueFull sid) = "HTTP/2 stream queue full: " ++ show sid
   show (UnknownDispatchedStream sid) = "Unknown HTTP/2 stream: " ++ show sid
   show (StreamNotDrained sid) = "HTTP/2 stream not drained: " ++ show sid
+  show (StreamHandlerActive sid) = "HTTP/2 stream handler active: " ++ show sid
+  show (ManagedStreamCanceled sid) = "HTTP/2 stream canceled: " ++ show sid

@@ -6,7 +6,7 @@
 
 typedef struct {
     int requests, responses, trailers, resets, closed, settings, ping, goaway;
-    int saw_sensitive;
+    int saw_sensitive, hold_credit;
     size_t data;
     uint8_t expected;
 } observations;
@@ -50,7 +50,8 @@ static void drain(idris_h2_session *s, observations *o)
             for (uint32_t i = 0; i < n; i++)
                 check(a[i] == o->expected, "DATA byte");
             o->data += n;
-            check(idris_h2_consume(s, stream, n) == 0, "consume DATA");
+            if (!o->hold_credit)
+                check(idris_h2_consume(s, stream, n) == 0, "consume DATA");
         }
         if (kind == IDRIS_H2_STREAM_CLOSE) {
             o->closed++;
@@ -192,6 +193,47 @@ static void session_checks(void)
     idris_h2_session_free(s);
 }
 
+/* Delayed credit from a closed stream must unblock another stream. */
+static void closed_credit_check(void)
+{
+    idris_h2_session *c = idris_h2_session_new(0), *s = idris_h2_session_new(1);
+    observations co = {0}, so = {0};
+    uint8_t bytes[16384] = {0};
+    check(c && s, "closed credit sessions");
+    exchange(c, s, &co, &so);
+    int32_t first = request(c, 0);
+    check(first > 0, "first credit stream");
+    exchange(c, s, &co, &so);
+    response(s, first);
+    co.hold_credit = 1;
+    check(idris_h2_write_data(s, first, bytes, sizeof(bytes), 0) == 0,
+          "stage held DATA");
+    exchange(c, s, &co, &so);
+    check(idris_h2_write_data(s, first, bytes, sizeof(bytes), 1) == 0,
+          "stage final held DATA");
+    exchange(c, s, &co, &so);
+    check(co.closed == 1 && co.data == 32768, "held DATA after closure");
+    check(idris_h2_consume(c, first, 32768) == 0, "credit closed stream");
+    exchange(c, s, &co, &so);
+    /* Keep the second stream's credit held too. Its data must fit in
+       the window restored solely by consumption of the first stream. */
+
+    int32_t second = request(c, 0);
+    check(second > first, "next credit stream");
+    exchange(c, s, &co, &so);
+    response(s, second);
+    for (int i = 0; i < 3; ++i) {
+        check(idris_h2_body_ready(s, second) == 1, "next stream writable");
+        check(idris_h2_write_data(s, second, bytes, sizeof(bytes), i == 2) == 0,
+              "stage next stream DATA");
+        exchange(c, s, &co, &so);
+    }
+    check(co.data == 81920 && co.closed == 2, "connection credit recovered");
+    check(idris_h2_consume(c, second, 49152) == 0, "credit second closed stream");
+    idris_h2_session_free(c);
+    idris_h2_session_free(s);
+}
+
 /* Check malformed input, header limits and event lifetime. */
 static void invalid_checks(void)
 {
@@ -263,6 +305,7 @@ int main(void)
     printf("nghttp2 %s\n", idris_h2_version());
     invalid_checks();
     session_checks();
+    closed_credit_check();
     queue_limit_check();
     puts("PASS: nghttp2 native binding tests");
     return EXIT_SUCCESS;
