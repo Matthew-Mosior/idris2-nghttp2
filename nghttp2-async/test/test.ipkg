@@ -1,0 +1,14 @@
+package nghttp2-async-test
+
+sourcedir  = "src"
+depends    = base
+           , nghttp2
+           , nghttp2-async
+           , async
+           , async-posix
+           , cptr
+           , ref1
+           , elin
+main       = Main
+executable = nghttp2-async-test
+postbuild  = "make -C ../../nghttp2/support async-test-install"

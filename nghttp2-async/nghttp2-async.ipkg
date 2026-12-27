@@ -1,0 +1,20 @@
+package nghttp2-async
+
+version    = 0.1.0
+authors    = "Matthew Mosior"
+license    = "BSD-3 Clause"
+brief      = "Asynchronous HTTP/2 session driver"
+sourcedir  = "src"
+depends    = base
+           , nghttp2
+           , async
+           , cptr
+           , ref1
+           , elin
+modules    = Network.HTTP2
+           , Network.HTTP2.Transport
+           , Network.HTTP2.Error
+           , Network.HTTP2.Event
+           , Network.HTTP2.Command
+           , Network.HTTP2.Connection
+           , Network.HTTP2.Internal.Buffer

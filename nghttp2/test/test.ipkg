@@ -1,0 +1,11 @@
+package nghttp2-test
+
+sourcedir  = "src"
+depends    = base
+           , nghttp2
+           , cptr
+           , ref1
+           , elin
+main       = Main
+executable = nghttp2-test
+postbuild  = "make -C ../support test-install"

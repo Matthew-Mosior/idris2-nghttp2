@@ -1,0 +1,4 @@
+build/
+nghttp2/support/.native/
+nghttp2/support/*.so
+nghttp2/support/*.dylib

@@ -1,0 +1,24 @@
+package nghttp2
+
+version     = 0.1.0
+authors     = "Matthew Mosior"
+license     = "BSD-3 Clause"
+brief       = "Idris2 bindings to nghttp2"
+sourcedir   = "src"
+depends     = base
+            , cptr
+            , ref1
+            , elin
+modules     = System.NGHTTP2
+            , System.NGHTTP2.Capabilities
+            , System.NGHTTP2.Error
+            , System.NGHTTP2.Frame
+            , System.NGHTTP2.Header
+            , System.NGHTTP2.Settings
+            , System.NGHTTP2.Stream
+            , System.NGHTTP2.Session
+            , System.NGHTTP2.Internal.Resource
+            , System.NGHTTP2.Prim
+
+prebuild    = "make -C support"
+postinstall = "make -C support install"
