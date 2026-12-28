@@ -336,6 +336,21 @@ pollAcceptOrDrain st =
     Nothing => if st.draining then Keep (Available Nothing)
                  else Keep (WaitFor st.changed)
 
+||| Claim a stream with a caller-controlled cancelable wait.
+||| The claim itself can remain masked until the handler is registered.
+|||
+acceptStreamOrDrainWith : Has HTTP2Error es => Dispatcher Server
+                       -> (Deferred World () -> Async e es ())
+                       -> Async e es (Maybe StreamId)
+acceptStreamOrDrainWith d wait = do
+  result <- lift1 (transition d pollAcceptOrDrain)
+  case result of
+    Available sid => pure sid
+    Rejected err => throw err
+    WaitFor changed => do
+      wait changed
+      acceptStreamOrDrainWith d wait
+
 ||| Accept existing pending requests until local GOAWAY seals the dispatcher.
 ||| Nothing means no further server requests will be admitted.
 ||| A received peer GOAWAY alone does not seal incoming request acceptance.
@@ -343,14 +358,7 @@ pollAcceptOrDrain st =
 export
 acceptStreamOrDrain : Has HTTP2Error es => Dispatcher Server
                    -> Async e es (Maybe StreamId)
-acceptStreamOrDrain d = do
-  result <- lift1 (transition d pollAcceptOrDrain)
-  case result of
-    Available sid => pure sid
-    Rejected err => throw err
-    WaitFor changed => do
-      await changed
-      acceptStreamOrDrain d
+acceptStreamOrDrain d = acceptStreamOrDrainWith d await
 
 ||| Wait until every discovered stream has been explicitly released.
 |||
@@ -867,6 +875,15 @@ acceptManagedStreamOrDrain : Has HTTP2Error es => ManagedDispatcher Server
                           -> Async e es (Maybe StreamId)
 acceptManagedStreamOrDrain (MkManaged d) = acceptStreamOrDrain d
 
+||| Acquire the next managed request with a caller-controlled wait.
+||| Use a cancellation mask around the claim and handler registration.
+|||
+export
+acceptManagedStreamOrDrainWith : Has HTTP2Error es => ManagedDispatcher Server
+                              -> (Deferred World () -> Async e es ())
+                              -> Async e es (Maybe StreamId)
+acceptManagedStreamOrDrainWith (MkManaged d) = acceptStreamOrDrainWith d
+
 ||| Drain native streams and all managed queues, leases and credit obligations.
 ||| Run this in the connection supervisor while stream tasks remain active.
 ||| The application must explicitly release each stream.
@@ -884,6 +901,13 @@ export
 managedDispatcherIdle : ManagedDispatcher role -> Async e es Bool
 managedDispatcherIdle (MkManaged d) =
   lift1 (transition d (\st => Keep (not st.stopped && null st.slots)))
+
+||| Observe dispatcher idleness and the exact next change notification.
+|||
+export
+watchManagedIdle : ManagedDispatcher role -> Async e es (Bool, Deferred World ())
+watchManagedIdle (MkManaged d) =
+  lift1 (transition d (\st => Keep (not st.stopped && null st.slots, st.changed)))
 
 ||| Abandon unfinished traffic, but preserve a completely drained stream.
 ||| The owner still accounts for native closure and all pending credit.

@@ -4,6 +4,7 @@ import Data.Linear.Deferred
 import Data.Linear.ELift1
 import Data.Linear.Ref1
 import Data.List
+import Data.Vect
 import IO.Async
 import IO.Async.BQueue
 import IO.Async.Loop.Posix
@@ -1730,6 +1731,215 @@ closedWriteChecks = do
     Left (There (Here (InvalidWriteCount 0 _))) => pure ()
     _ => throw InvalidState
 
+||| Read initial request headers in a supervised handler.
+|||
+serverRequestHeaders : ServerStream Poll [NGHTTP2Error, HTTP2Error] -> TestAsync ()
+serverRequestHeaders stream = do
+  ready <- withServerStreamEvent stream $ \event => case event of
+    Nothing => throw InvalidState
+    Just ev => case (ev.metadata.kind, ev.metadata.frame) of
+      (FrameReceived, HeadersFrame) => pure True
+      (StreamEnded, _) => throw InvalidState
+      _ => pure False
+  if ready then pure () else serverRequestHeaders stream
+
+||| Verify capacity, stream-local failure and in-flight response completion.
+|||
+serverAdmissionChecks : TestAsync ()
+serverAdmissionChecks = do
+  (clientTransport, serverTransport) <- memoryPair
+  entered <- lift1 deferred1
+  proceed <- lift1 deferred1
+  let handler : ServerStream Poll [NGHTTP2Error, HTTP2Error] -> TestAsync ()
+      handler stream = do
+        serverRequestHeaders stream
+        if (serverStreamId stream).streamId == 1
+          then throw InvalidState
+          else do
+            lift1 (putDeferred1 entered ())
+            await proceed
+            respondServer stream [header ":status" "200"] StreamingBody
+            writeServerData stream [1,2,3] BeforeTrailers
+            sendServerTrailers stream [header "grpc-status" "0"]
+  let cfg : ServerConfig = {maxConnections := 1} defaultServerConfig
+  withHTTP2Server cfg handler $ \supervisor => do
+    accepted <- tryServeConnection supervisor (\use => use serverTransport)
+    ticket <- case accepted of
+      ConnectionAccepted ticket => pure ticket
+      _ => throw InvalidState
+    rejected <- tryServeConnection supervisor (\_ => throw InvalidState)
+    case rejected of
+      ConnectionLimitReached => pure ()
+      _ => throw InvalidState
+    withManagedDriver Client clientTransport defaultDispatchLimits discard $ \c,d => do
+      let headers = [header ":method" "GET", header ":scheme" "http",
+                     header ":authority" "localhost", header ":path" "/"]
+      a <- openManagedStream c d headers NoBody
+      b <- openManagedStream c d headers NoBody
+      await entered
+      failed <- managedEnd d a
+      ensure (failed == errorCode Cancel)
+      bracket (start (shutdownServer supervisor)) (\f => do
+        goaway <- awaitPeerGoAway c
+        ensure (goaway.wireError == 0 && goaway.lastStreamId == b.streamId)
+        after <- tryServeConnection supervisor (\_ => throw InvalidState)
+        case after of
+          ServerDraining => pure ()
+          _ => throw InvalidState
+        lift1 (putDeferred1 proceed ())
+        bytes <- managedResponse d b []
+        ensure (bytes == [1,2,3])
+        recover !(join f)) cancel
+    recover !(awaitServerConnection ticket)
+
+||| Verify an establishing connection occupies a permit and is force-joined.
+|||
+serverStartupChecks : TestAsync ()
+serverStartupChecks = do
+  started <- lift1 deferred1
+  stopped <- lift1 deferred1
+  let cfg : ServerConfig = {maxConnections := 1, drainGrace := fromNano 20000000}
+                         defaultServerConfig
+  withHTTP2Server cfg (\_ => pure ()) $ \supervisor => do
+    admission <- tryServeConnection supervisor (\_ =>
+      guarantee (lift1 (putDeferred1 started ()) >> never)
+                (lift1 (putDeferred1 stopped ())))
+    ticket <- the (TestAsync (ServerTicket [NGHTTP2Error, HTTP2Error])) $
+      case admission of
+        ConnectionAccepted ticket => pure ticket
+        _ => throw InvalidState
+    await started
+    shutdownServer supervisor
+    await stopped
+    outcome <- awaitServerConnection ticket
+    case outcome of
+      Canceled => pure ()
+      _ => throw InvalidState
+
+||| Verify that an idle connection receives a graceful GOAWAY.
+|||
+serverIdleChecks : TestAsync ()
+serverIdleChecks = do
+  (clientTransport, serverTransport) <- memoryPair
+  let cfg : ServerConfig = {maxConnections := 1, maxConnectionIdle := Just (fromNano 50000000)}
+                           defaultServerConfig
+  withHTTP2Server cfg (\_ => pure ()) $ \supervisor => do
+    accepted <- tryServeConnection supervisor (\use => use serverTransport)
+    ticket <- case accepted of
+      ConnectionAccepted ticket => pure ticket
+      _ => throw InvalidState
+    withDriver Client clientTransport discard $ \c => do
+      info <- awaitPeerGoAway c
+      ensure (info.wireError == 0 && info.lastStreamId == 0)
+      recover !(awaitServerConnection ticket)
+    replacement <- tryServeConnection supervisor (\_ => pure ())
+    case replacement of
+      ConnectionAccepted next => recover !(awaitServerConnection next)
+      _ => throw InvalidState
+
+||| Excessive unsolicited PINGs cause an error GOAWAY and close only that connection.
+|||
+serverPingChecks : TestAsync ()
+serverPingChecks = do
+  (clientTransport, serverTransport) <- memoryPair
+  let cfg : ServerConfig = {peerPingPolicy := Just (MkPeerPingPolicy (fromNano 10000000000) 0)}
+                           defaultServerConfig
+  withHTTP2Server cfg (\_ => pure ()) $ \supervisor => do
+    admission <- tryServeConnection supervisor (\use => use serverTransport)
+    ticket <- case admission of
+      ConnectionAccepted ticket => pure ticket
+      _ => throw InvalidState
+    withDriver Client clientTransport discard $ \c => do
+      _ <- probePing c (fromNano 3000000000)
+      command c (Ping [1,2,3,4,5,6,7,8])
+      info <- awaitPeerGoAway c
+      ensure (info.wireError == errorCode EnhanceYourCalm)
+      result <- the (TestAsync (Outcome [NGHTTP2Error, HTTP2Error] ()))
+                    (awaitServerConnection ticket)
+      case result of
+        Error (There (Here ExcessivePeerPings)) => pure ()
+        _ => throw InvalidState
+
+||| A blocked handler must not delay a sibling on the same connection.
+||| A failed transport factory must not tear down the healthy connection.
+|||
+serverConcurrentChecks : TestAsync ()
+serverConcurrentChecks = do
+  (clientTransport, serverTransport) <- memoryPair
+  entered <- lift1 deferred1
+  proceed <- lift1 deferred1
+  let handler : ServerStream Poll [NGHTTP2Error, HTTP2Error] -> TestAsync ()
+      handler stream = do
+        serverRequestHeaders stream
+        if (serverStreamId stream).streamId == 1
+          then do
+            lift1 (putDeferred1 entered ())
+            await proceed
+          else pure ()
+        respondServer stream [header ":status" "200"] NoBody
+  let cfg : ServerConfig = {maxConnections := 2} defaultServerConfig
+  withHTTP2Server cfg handler $ \supervisor => do
+    live <- tryServeConnection supervisor (\use => use serverTransport)
+    ticket <- case live of
+      ConnectionAccepted ticket => pure ticket
+      _ => throw InvalidState
+    failed <- tryServeConnection supervisor (\_ => throw InvalidState)
+    case failed of
+      ConnectionAccepted bad => do
+        outcome <- the (TestAsync (Outcome [NGHTTP2Error, HTTP2Error] ()))
+                       (awaitServerConnection bad)
+        case outcome of
+          Error (Here InvalidState) => pure ()
+          _ => throw InvalidState
+      _ => throw InvalidState
+    withManagedDriver Client clientTransport defaultDispatchLimits discard $ \c,d => do
+      let headers = [header ":method" "GET", header ":scheme" "http",
+                     header ":authority" "localhost", header ":path" "/"]
+      a <- openManagedStream c d headers NoBody
+      await entered
+      b <- openManagedStream c d headers NoBody
+      ensure (!(managedResponse d b []) == [])
+      lift1 (putDeferred1 proceed ())
+      ensure (!(managedResponse d a []) == [])
+      bracket (start (shutdownServer supervisor)) (\f => do
+        info <- awaitPeerGoAway c
+        ensure (info.wireError == 0)
+        recover !(join f)) cancel
+      recover !(awaitServerConnection ticket)
+
+||| Age-based retirement sends GOAWAY, then cancels an unfinished request.
+|||
+serverAgeChecks : TestAsync ()
+serverAgeChecks = do
+  (clientTransport, serverTransport) <- memoryPair
+  entered <- lift1 deferred1
+  finalized <- lift1 deferred1
+  let handler : ServerStream Poll [NGHTTP2Error, HTTP2Error] -> TestAsync ()
+      handler stream = do
+        serverRequestHeaders stream
+        guarantee (lift1 (putDeferred1 entered ()) >> never)
+                  (lift1 (putDeferred1 finalized ()))
+  let cfg : ServerConfig = {maxConnectionAge := Just (fromNano 500000000),
+                            drainGrace := fromNano 100000000} defaultServerConfig
+  withHTTP2Server cfg handler $ \supervisor => do
+    accepted <- tryServeConnection supervisor (\use => use serverTransport)
+    ticket <- case accepted of
+      ConnectionAccepted ticket => pure ticket
+      _ => throw InvalidState
+    withManagedDriver Client clientTransport defaultDispatchLimits discard $ \c,d => do
+      let headers = [header ":method" "GET", header ":scheme" "http",
+                     header ":authority" "localhost", header ":path" "/"]
+      sid <- openManagedStream c d headers NoBody
+      await entered
+      info <- awaitPeerGoAway c
+      ensure (info.wireError == 0 && info.lastStreamId == sid.streamId)
+      result <- the (TestAsync (Outcome [NGHTTP2Error, HTTP2Error] ()))
+                    (awaitServerConnection ticket)
+      case result of
+        Error (There (Here ServerDrainTimeout)) => pure ()
+        _ => throw InvalidState
+      await finalized
+
 ||| Run the asynchronous HTTP/2 tests through the POSIX event loop.
 |||
 main : IO ()
@@ -1768,7 +1978,13 @@ main = simpleApp $ do
     pooledWriteChecks
     connectionWindowChecks
     resetWriteChecks
-    closedWriteChecks))
+    closedWriteChecks
+    serverAdmissionChecks
+    serverStartupChecks
+    serverIdleChecks
+    serverPingChecks
+    serverConcurrentChecks
+    serverAgeChecks))
   case result of
     Right () => liftIO (putStrLn "PASS: nghttp2 asynchronous driver tests")
     Left (Here e) => liftIO (putStrLn ("FAIL: " ++ show e) >> exitFailure)

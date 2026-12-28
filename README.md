@@ -255,6 +255,17 @@ independent stream leases, dynamic peer SETTINGS capacity and shared workers.
 See [connection pooling](docs/pooling.md) for the API, ownership rules,
 capacity management and GOAWAY behavior.
 
+### Server connection lifecycle
+
+`Network.HTTP2.Server` provides a transport-independent supervisor for
+bounded connection admission, concurrent managed stream handlers, and
+GOAWAY-aware shutdown. Optional connection age, idle and peer PING
+policies support controlled connection retirement. The application owns
+its listener and scopes transport establishment through a factory.
+
+See [supervised HTTP/2 servers](docs/server.md) for the server API,
+admission and ownership rules, response streaming and shutdown behavior.
+
 ## Testing
 
 From the repository root, run all tests with:

@@ -38,7 +38,7 @@ data Message : Role -> Type where
   Invoke : Command role a -> Once World (CommandResult a)
         -> Message role
   ScheduleWrite : WriteTicket -> Message role
-  StartDrain : Once World (CommandResult GoAwayInfo) -> Message role
+  StartDrain : StreamError -> Once World (CommandResult GoAwayInfo) -> Message role
   Flush : Once World (Either HTTP2Error ()) -> Message role
 
 ||| An opaque, scoped command endpoint.
@@ -116,6 +116,19 @@ flush c@(MkConnection _ _ post) = do
     Left err => throw err
     Right () => pure ()
 
+||| Begin owner-serialized draining with a supplied wire error.
+||| Repeated requests preserve the first cutoff and error.
+|||
+export
+beginDrainWithError : Has HTTP2Error es => Has NGHTTP2Error es
+                   => Connection role e es -> StreamError -> Async e es GoAwayInfo
+beginDrainWithError c@(MkConnection _ _ post) err = do
+  ensureOpen c
+  reply <- lift1 once1
+  post (StartDrain err reply)
+  result <- awaitOnce reply
+  resolveCommand result
+
 ||| Begin graceful shutdown on the native owner.
 ||| The cutoff covers the last processed and any already admitted peer streams.
 ||| Repeated calls retain the existing local cutoff and do not queue another frame.
@@ -123,12 +136,7 @@ flush c@(MkConnection _ _ post) = do
 export
 beginDrain : Has HTTP2Error es => Has NGHTTP2Error es
           => Connection role e es -> Async e es GoAwayInfo
-beginDrain c@(MkConnection _ _ post) = do
-  ensureOpen c
-  reply <- lift1 once1
-  post (StartDrain reply)
-  result <- awaitOnce reply
-  resolveCommand result
+beginDrain c = beginDrainWithError c NoError
 
 ||| Wait for the peer's first observed GOAWAY.
 ||| Later calls can observe a lowered cutoff through connectionStatus.
@@ -408,11 +416,11 @@ executeTracked s buf _ cmd t =
   let result # t := execute s buf cmd t
    in NativeResult result # t
 
-||| Submit NO_ERROR GOAWAY covering the current native and admitted peer cutoff.
+||| Submit GOAWAY covering the current native and admitted peer cutoff.
 ||| The owner commits the admission gate before waking the requester.
 |||
-startDrain : Session role -> Lifecycle -> F1 World (CommandResult GoAwayInfo)
-startDrain s life t =
+startDrain : Session role -> Lifecycle -> StreamError -> F1 World (CommandResult GoAwayInfo)
+startDrain s life reason t =
   let status # t := lifecycleStatus life t
    in case status.localGoAway of
         Just info => NativeResult (Right info) # t
@@ -421,10 +429,10 @@ startDrain s life t =
           Right last # t =>
             let admitted # t := admittedPeerCutoff life t
                 cutoff = max last admitted
-             in case submitGoAway s cutoff NoError t of
+             in case submitGoAway s cutoff reason t of
                   Left err # t => NativeResult (Left err) # t
                   Right () # t =>
-                    let info = MkGoAwayInfo cutoff 0
+                    let info = MkGoAwayInfo cutoff (errorCode reason)
                         () # t := recordLocalGoAway life info t
                      in NativeResult (Right info) # t
 
@@ -461,8 +469,8 @@ handleMessage s input cmdBuf scratch sink channels state (Invoke cmd reply) = do
 handleMessage s input cmdBuf scratch sink channels state (ScheduleWrite ticket) = do
   queued <- lift1 (admitWrite state.writes ticket)
   pure (MkOwnerState state.busy state.pending queued)
-handleMessage s input cmdBuf scratch sink channels state (StartDrain reply) = do
-  rc <- lift1 (startDrain s channels.lifecycle)
+handleMessage s input cmdBuf scratch sink channels state (StartDrain reason reply) = do
+  rc <- lift1 (startDrain s channels.lifecycle reason)
   drain s scratch sink
   lift1 (putOnce1 reply rc)
   pure state

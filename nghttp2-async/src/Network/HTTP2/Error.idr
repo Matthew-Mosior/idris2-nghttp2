@@ -36,6 +36,9 @@ data HTTP2Error
   | PingSequenceExhausted
   | ReservedPingPayload
   | PingTimeout
+  | InvalidServerConfig
+  | ServerDrainTimeout
+  | ExcessivePeerPings
   | InvalidKeepaliveConfig
 
 ||| Render driver errors without exposing payload contents.
@@ -73,4 +76,7 @@ Show HTTP2Error where
   show PingSequenceExhausted = "HTTP/2 health probe sequence exhausted"
   show ReservedPingPayload = "HTTP/2 PING payload reserved for health probes"
   show PingTimeout = "HTTP/2 PING acknowledgement timed out"
+  show InvalidServerConfig = "Invalid HTTP/2 server configuration"
+  show ServerDrainTimeout = "HTTP/2 server graceful drain timed out"
+  show ExcessivePeerPings = "HTTP/2 peer exceeded its PING rate limit"
   show InvalidKeepaliveConfig = "HTTP/2 keepalive requires positive durations"
