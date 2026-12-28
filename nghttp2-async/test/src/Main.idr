@@ -1079,6 +1079,273 @@ idleKeepaliveReplacement = do
   closedCount <- lift1 (read1 closed)
   ensure (count == 2 && openedCount == 1 && closedCount == 1)
 
+||| A complete response through the restricted pooled stream endpoint.
+|||
+sharedResponse : PooledStream Poll [NGHTTP2Error, HTTP2Error]
+              -> List Bits8 -> TestAsync (List Bits8)
+sharedResponse stream bytes = do
+  next <- withPooledStreamEvent stream $ \event => case event of
+    Nothing => pure Nothing
+    Just ev => case ev.metadata.kind of
+      DataChunk => pure (Just (bytes ++ ev.first))
+      StreamEnded => do
+        ensure (ev.metadata.code == 0)
+        pure (Just bytes)
+      _ => pure (Just bytes)
+  case next of
+    Nothing => pure bytes
+    Just acc => sharedResponse stream acc
+
+||| Request headers shared by the multiplexed pool tests.
+|||
+sharedHeaders : List Header
+sharedHeaders = [header ":method" "GET", header ":scheme" "http",
+                 header ":authority" "localhost", header ":path" "/shared"]
+
+||| Complete one request and return its physical-connection-local ID.
+|||
+sharedRequest : MultiplexedPool Poll [NGHTTP2Error, HTTP2Error] -> TestAsync StreamId
+sharedRequest pool =
+  withPooledStream pool sharedHeaders NoBody $ \stream => do
+    bytes <- sharedResponse stream []
+    ensure (bytes == [1,2,3])
+    pure (pooledStreamId stream)
+
+||| Cancel and join a structured test child.
+|||
+stopTestChild : Fiber es a -> Async Poll fs ()
+stopTestChild f = do
+  cancel f
+  _ <- join f
+  pure ()
+
+||| Hold a lease while a second independent caller makes a request.
+||| With one local slot a second physical connection must be established.
+|||
+sharedScale : Nat -> TestAsync ()
+sharedScale local = do
+  opened <- lift1 (ref1 (the Nat 0))
+  closed <- lift1 (ref1 (the Nat 0))
+  entered <- lift1 once1
+  let limits = MkDispatchLimits local 256 262144
+  withMultiplexedPool 2 (poolFactory opened closed) limits discard $ \pool => do
+    let hold : TestAsync () = withPooledStream pool sharedHeaders NoBody $ \stream => do
+          bytes <- sharedResponse stream []
+          ensure (bytes == [1,2,3] && (pooledStreamId stream).streamId == 1)
+          lift1 (putOnce1 entered ())
+          never
+    bracket (start hold)
+      (\_ => do
+        awaitOnce entered
+        sid <- sharedRequest pool
+        n <- lift1 (read1 opened)
+        if local == 1
+          then ensure (n == 2 && sid.streamId == 1)
+          else ensure (n == 1 && sid.streamId == 3))
+      stopTestChild
+    _ <- sharedRequest pool
+    pure ()
+  n <- lift1 (read1 opened)
+  m <- lift1 (read1 closed)
+  ensure (n == m && n == (if local == 1 then 2 else 1))
+
+||| Notify when the peer advertises a zero concurrency limit.
+|||
+zeroCapacitySink : Once World () -> EventSink
+zeroCapacitySink zero ev t =
+  case ev.metadata.kind of
+    SettingReceived =>
+      if ev.metadata.code == 3 && ev.metadata.auxiliary == 0
+        then let () # t := putOnce1 zero () t in Right () # t
+        else Right () # t
+    _ => Right () # t
+
+||| Lower the limit while a live stream exists, then raise it without closing.
+||| The second request succeeds while the first remains open.
+|||
+changingServer : Once World () -> Once World ()
+              -> Transport Poll [NGHTTP2Error, HTTP2Error] -> TestAsync ()
+changingServer raise canceledStream transport =
+  withManagedDriver Server transport defaultDispatchLimits discard $ \c,d => do
+    first <- acceptManagedStream d
+    managedHeaders d first
+    command c (SettingUpdate MaxConcurrentStreams 0)
+    flush c
+    awaitOnce raise
+    command c (SettingUpdate MaxConcurrentStreams 2)
+    flush c
+    second <- acceptManagedStream d
+    managedHeaders d second
+    canceledCode <- managedEnd d first
+    ensure (canceledCode == 8)
+    lift1 (putOnce1 canceledStream ())
+    command c (Respond second [header ":status" "200"] StreamingBody)
+    command c (WriteData second [1,2,3] EndStream)
+    flush c
+    code <- managedEnd d second
+    ensure (code == 0)
+    never
+
+||| Use a custom server for each newly opened in-memory transport.
+|||
+sharedFactory : (Transport Poll [NGHTTP2Error, HTTP2Error] -> TestAsync ())
+             -> TransportFactory Poll [NGHTTP2Error, HTTP2Error]
+sharedFactory server use = do
+  (clientWire, serverWire) <- memoryPair
+  bracket (start (server serverWire)) (\_ => use clientWire) stopTestChild
+
+||| Verify dynamic limits, canceled waiters and cancellation of a live sibling.
+|||
+sharedDynamic : TestAsync ()
+sharedDynamic = do
+  zero <- lift1 once1
+  raise <- lift1 once1
+  canceledStream <- lift1 once1
+  held <- lift1 once1
+  entered <- lift1 once1
+  withMultiplexedPool 1 (sharedFactory (changingServer raise canceledStream))
+      defaultDispatchLimits (zeroCapacitySink zero) $ \pool => do
+    let hold : TestAsync () = withPooledStream pool sharedHeaders NoBody $ \stream => do
+          lift1 (putOnce1 held ())
+          never
+    let waiting : TestAsync () = withPooledStream pool sharedHeaders NoBody $ \_ =>
+          throw InvalidState
+    let second : TestAsync StreamId = withPooledStream pool sharedHeaders NoBody $ \stream => do
+          lift1 (putOnce1 entered ())
+          bytes <- sharedResponse stream []
+          ensure (bytes == [1,2,3])
+          pure (pooledStreamId stream)
+    bracket (start hold)
+      (\first => do
+        awaitOnce held
+        awaitOnce zero
+        bracket (start waiting)
+          (\f => do
+            cede
+            cancel f
+            outcome <- join f
+            case outcome of
+              Canceled => pure ()
+              _ => throw InvalidState)
+          stopTestChild
+        bracket (start second)
+          (\f => do
+            cede
+            early <- lift1 (completedOnce1 entered)
+            ensure (not early)
+            lift1 (putOnce1 raise ())
+            awaitOnce entered
+            cancel first
+            outcome <- join first
+            case outcome of
+              Canceled => pure ()
+              _ => throw InvalidState
+            awaitOnce canceledStream
+            outcome <- join f
+            case outcome of
+              Succeeded sid => ensure (sid.streamId == 3)
+              _ => throw InvalidState)
+          stopTestChild)
+      stopTestChild
+
+||| Send GOAWAY with a request still in flight, then let it finish normally.
+|||
+sharedDrainServer : Once World ()
+                 -> Transport Poll [NGHTTP2Error, HTTP2Error] -> TestAsync ()
+sharedDrainServer release transport =
+  withManagedDriver Server transport defaultDispatchLimits discard $ \c,d => do
+    sid <- acceptManagedStream d
+    managedHeaders d sid
+    _ <- beginDrain c
+    flush c
+    awaitOnce release
+    command c (Respond sid [header ":status" "200"] StreamingBody)
+    command c (WriteData sid [1,2,3] EndStream)
+    flush c
+    code <- managedEnd d sid
+    ensure (code == 0)
+    never
+
+||| Shift new work to another physical connection without canceling the old RPC.
+|||
+sharedGoAway : TestAsync ()
+sharedGoAway = do
+  goaway <- lift1 once1
+  release <- lift1 once1
+  calls <- lift1 (ref1 (the Nat 0))
+  let factory : TransportFactory Poll [NGHTTP2Error, HTTP2Error] = \use => do
+        n <- lift1 (casupdate1 calls (\i => (S i, i)))
+        case n of
+          Z => sharedFactory (sharedDrainServer release) use
+          S _ => sharedFactory poolServer use
+  withMultiplexedPool 2 factory defaultDispatchLimits (loweredSink goaway) $ \pool =>
+    bracket (start (sharedRequest pool))
+      (\first => do
+        awaitOnce goaway
+        sid <- sharedRequest pool
+        ensure (sid.streamId == 1)
+        lift1 (putOnce1 release ())
+        result <- join first
+        case result of
+          Succeeded id => ensure (id.streamId == 1)
+          _ => throw InvalidState
+        reused <- sharedRequest pool
+        ensure (reused.streamId == 3)
+        count <- lift1 (read1 calls)
+        ensure (count == 2))
+      stopTestChild
+
+||| Stop accepting incoming bytes on the first worker after a healthy request.
+||| A later keepalive timeout must retire it without leaking its physical slot.
+|||
+sharedUnhealthy : TestAsync ()
+sharedUnhealthy = do
+  blocked <- lift1 (ref1 False)
+  closedBad <- lift1 once1
+  calls <- lift1 (ref1 (the Nat 0))
+  let factory : TransportFactory Poll [NGHTTP2Error, HTTP2Error] = \use => do
+        n <- lift1 (casupdate1 calls (\i => (S i, i)))
+        case n of
+          Z => guaranteeCase
+            (sharedFactory poolServer (\wire =>
+              let read : WireBuffer -> TestAsync Bits64 = \buf => do
+                    stop <- lift1 (read1 blocked)
+                    if stop then never else wire.readSome buf
+               in use (MkTransport read wire.writeSome)))
+            (\_ => lift1 (putOnce1 closedBad ()))
+          S _ => sharedFactory poolServer use
+  let cfg = MkKeepaliveConfig (fromNano 1000000000) (fromNano 100000000) True
+  withKeepaliveMultiplexedPool 1 cfg factory defaultDispatchLimits discard $ \pool => do
+    first <- sharedRequest pool
+    ensure (first.streamId == 1)
+    lift1 (write1 blocked True)
+    awaitOnce closedBad
+    second <- sharedRequest pool
+    ensure (second.streamId == 1)
+  n <- lift1 (read1 calls)
+  ensure (n == 2)
+
+||| Validate non-ACK SETTINGS observation and zero-limit admission.
+|||
+settingsCapacityChecks : TestAsync ()
+settingsCapacityChecks = do
+  life <- lift1 newLifecycle
+  initial <- lift1 (lifecycleStatus life)
+  ensure (streamCapacity 32 initial == 0)
+  let setting = MkOwnedEvent (MkEvent SettingReceived 0 SettingsFrame 0 3 7 0 0) [] []
+  lift1 (observeSettings life setting)
+  let ack = MkOwnedEvent (MkEvent FrameReceived 0 SettingsFrame 1 0 0 0 0) [] []
+  lift1 (observeSettings life ack)
+  before <- lift1 (lifecycleStatus life)
+  ensure (not before.peerSettingsReceived)
+  lift1 (observeSettings life (synthetic 0 FrameReceived SettingsFrame []))
+  after <- lift1 (lifecycleStatus life)
+  ensure (streamCapacity 32 after == 7 && streamCapacity 4 after == 4)
+  let zero = MkOwnedEvent (MkEvent SettingReceived 0 SettingsFrame 0 3 0 0 0) [] []
+  lift1 (observeSettings life zero)
+  final <- lift1 (lifecycleStatus life)
+  ensure (streamCapacity 32 final == 0 && permitsNewStreams final)
+
 ||| Run the asynchronous HTTP/2 tests through the POSIX event loop.
 |||
 main : IO ()
@@ -1105,7 +1372,13 @@ main = simpleApp $ do
     pingTrackerChecks
     pingRoundTrip
     pingTimeoutCheck
-    idleKeepaliveReplacement))
+    idleKeepaliveReplacement
+    settingsCapacityChecks
+    sharedScale 2
+    sharedScale 1
+    sharedDynamic
+    sharedGoAway
+    sharedUnhealthy))
   case result of
     Right () => liftIO (putStrLn "PASS: nghttp2 asynchronous driver tests")
     Left (Here e) => liftIO (putStrLn ("FAIL: " ++ show e) >> exitFailure)

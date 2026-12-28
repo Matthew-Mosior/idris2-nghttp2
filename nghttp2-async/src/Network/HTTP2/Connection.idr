@@ -62,6 +62,12 @@ export
 connectionStatus : Connection role e es -> Async e es ConnectionStatus
 connectionStatus (MkConnection life _ _) = lift1 (lifecycleStatus life)
 
+||| Read capacity and lifecycle with their exact change notification.
+|||
+export
+watchConnection : Connection role e es -> Async e es (ConnectionStatus, Deferred World ())
+watchConnection (MkConnection life _ _) = lift1 (watchLifecycle life)
+
 ||| Propagate either the admission decision or the native result.
 |||
 resolveCommand : Has HTTP2Error es => Has NGHTTP2Error es
@@ -188,6 +194,7 @@ trackedSink : Lifecycle -> PingTracker -> ActionSink -> ActionSink
 trackedSink life tracker sink ev t =
   let () # t := observePing tracker ev t
       () # t := observeGoAway life ev t
+      () # t := observeSettings life ev t
       decision # t := admitEvent life ev t
    in case decision of
         Suppress actions =>
@@ -358,6 +365,17 @@ offer s wire scratch sink channels state =
           channels.writeNext n
           pure (MkOwnerState True state.pending)
 
+||| Execute a native request and track its ID before draining callbacks.
+|||
+submitTracked : Session Client -> WireBuffer -> Lifecycle
+             -> List Header -> BodyMode -> F1 World (CommandResult StreamId)
+submitTracked s buf life headers mode t =
+  case execute s buf (OpenRequest headers mode) t of
+    Left err # t => NativeResult (Left err) # t
+    Right sid # t =>
+      let () # t := trackLocalStream life sid t
+       in NativeResult (Right sid) # t
+
 ||| Execute an application command after the owner's admission check.
 ||| Updating local stream tracking before draining callbacks avoids registration races.
 |||
@@ -366,14 +384,17 @@ executeTracked : Session role -> WireBuffer -> Lifecycle
 executeTracked s buf life (OpenRequest headers mode) t =
   let status # t := lifecycleStatus life t
    in if permitsNewStreams status
-        then case execute s buf (OpenRequest headers mode) t of
-          Left err # t => NativeResult (Left err) # t
-          Right sid # t =>
-            let () # t := trackLocalStream life sid t
-             in NativeResult (Right sid) # t
+        then submitTracked s buf life headers mode t
         else case status.phase of
           ConnectionClosed => AdmissionFailure DriverClosed # t
           _ => AdmissionFailure ConnectionDraining # t
+executeTracked s buf life (OpenRequestWithinCapacity headers mode) t =
+  let status # t := lifecycleStatus life t
+   in if not (permitsNewStreams status)
+        then AdmissionFailure ConnectionDraining # t
+        else if status.activeStreams >= streamCapacity status.peerMaxConcurrentStreams status
+          then AdmissionFailure StreamCapacityUnavailable # t
+          else submitTracked s buf life headers mode t
 executeTracked s buf life (GoAway last err) t =
   case execute s buf (GoAway last err) t of
     Left failure # t => NativeResult (Left failure) # t
@@ -481,6 +502,34 @@ withDriverChild child use =
     cancel f
     _ <- join f
     pure ())
+
+||| Wait until the native owner is no longer available.
+|||
+awaitClosed : Connection role e es -> Async e es ()
+awaitClosed c = do
+  (status, changed) <- watchConnection c
+  case status.phase of
+    ConnectionClosed => pure ()
+    _ => do
+      await changed
+      awaitClosed c
+
+||| Execute a command during a masked stream acquisition.
+||| Closing the driver wakes the acquisition even if its reply was never sent.
+||| Use this only while masked, since cancellation cannot retract a command.
+|||
+export
+acquireCommand : Has HTTP2Error es => Has NGHTTP2Error es
+              => Connection role e es -> Command role a -> Async e es a
+acquireCommand c cmd = do
+  done <- bqueueOf (Either (Outcome es a) ()) 2
+  let sender : Async e es a = guaranteeCase (command c cmd) (enqueue done . Left)
+  let watcher : Async e es () = awaitClosed c >> enqueue done (Right ())
+  withDriverChild sender $ withDriverChild watcher $ do
+    result <- dequeue done
+    case result of
+      Left outcome => appResult outcome
+      Right () => throw DriverClosed
 
 ||| Inspect health observations without sending a new PING.
 |||

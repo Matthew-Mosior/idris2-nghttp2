@@ -791,6 +791,14 @@ openManagedStream : Has NGHTTP2Error es => Has HTTP2Error es
                  -> List Header -> BodyMode -> Async e es StreamId
 openManagedStream c (MkManaged d) = openStream c d
 
+||| Register an already acquired capacity-checked stream.
+||| The pool masks native submission and registration as one acquisition.
+|||
+export
+registerManagedStream : Has HTTP2Error es => ManagedDispatcher Client
+                     -> StreamId -> Async e es ()
+registerManagedStream (MkManaged d) sid = eliftEither (registerEntry d sid)
+
 ||| Discover the next managed server stream.
 |||
 export
@@ -876,3 +884,26 @@ export
 managedDispatcherIdle : ManagedDispatcher role -> Async e es Bool
 managedDispatcherIdle (MkManaged d) =
   lift1 (transition d (\st => Keep (not st.stopped && null st.slots)))
+
+||| Abandon unfinished traffic, but preserve a completely drained stream.
+||| The owner still accounts for native closure and all pending credit.
+|||
+settleEntry : StreamId -> DispatchState -> Change (Either HTTP2Error ())
+settleEntry sid st =
+  if st.stopped then Keep (Left DispatcherClosed)
+  else case lookupSlot sid.streamId st.slots of
+    Nothing => Keep (Left (UnknownDispatchedStream sid.streamId))
+    Just slot =>
+      if slot.leased then Keep (Left (StreamHandlerActive sid.streamId))
+      else if slot.ended && slot.count == 0 then Keep (Right ())
+      else Replace (replaceSlot (abortSlot slot) st.slots) (Right ())
+
+||| Settle a scoped managed stream even if its callback failed or canceled.
+||| The caller must have joined every child event handler first.
+|||
+export
+settleManagedStream : Has HTTP2Error es => ManagedDispatcher role
+                   -> StreamId -> Async e es ()
+settleManagedStream m@(MkManaged d) sid = do
+  eliftEither (transition d (settleEntry sid))
+  releaseManagedStream m sid

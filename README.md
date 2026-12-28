@@ -243,6 +243,9 @@ that are draining, failed or retain unreleased streams are not reused.
 Checkouts are cancellation-aware, and the transport factory owns
 establishment and cleanup.
 
+See [multiplexed connection pooling](docs/multiplexed-pooling.md) for
+independent stream leases, dynamic peer SETTINGS capacity and shared workers.
+
 See [connection pooling](docs/pooling.md) for the API, ownership rules,
 capacity management and GOAWAY behavior.
 

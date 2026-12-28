@@ -65,7 +65,9 @@ A connection's native session, transport reader, transport writer and stream
 dispatcher persist across successful checkouts. Each checkout exclusively owns
 the logical endpoint and can multiplex multiple streams within its callback.
 Separate callbacks can run simultaneously on different connections. This
-version does not share one connection between unrelated callbacks.
+exclusive API does not share one connection between unrelated callbacks.
+For independent request callbacks sharing a physical connection, use
+[multiplexed connection pooling](multiplexed-pooling.md).
 
 A callback must supervise and join its stream tasks, drain all managed stream
 events, and explicitly call `releaseManagedStream` for every stream. The pool flushes serializable output before returning a clean checkout. A successful

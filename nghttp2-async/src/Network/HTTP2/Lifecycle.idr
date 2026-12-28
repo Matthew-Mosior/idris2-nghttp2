@@ -31,6 +31,8 @@ record ConnectionStatus where
   peerGoAway : Maybe GoAwayInfo
   activeStreams : Nat
   receivedEOF : Bool
+  peerSettingsReceived : Bool
+  peerMaxConcurrentStreams : Nat
 
 ||| Whether the connection is eligible for new locally initiated streams.
 ||| The native owner checks admission again when executing the request.
@@ -51,3 +53,13 @@ peerDidNotProcess status sid =
   case status.peerGoAway of
     Nothing => False
     Just info => sid.streamId > 0 && sid.streamId > info.lastStreamId
+
+||| The locally initiated stream budget after the peer's initial SETTINGS.
+||| Zero is a valid advertised limit. Existing streams are not revoked.
+|||
+public export
+streamCapacity : Nat -> ConnectionStatus -> Nat
+streamCapacity local status =
+  if status.peerSettingsReceived && permitsNewStreams status
+    then min local status.peerMaxConcurrentStreams
+    else 0

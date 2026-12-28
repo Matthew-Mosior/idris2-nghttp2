@@ -28,6 +28,7 @@ data HTTP2Error
   | ConnectionNotDraining
   | ConnectionPoolClosed
   | ConnectionPoolFailure String
+  | StreamCapacityUnavailable
   | PooledConnectionBusy
   | PingInProgress
   | PingSequenceExhausted
@@ -62,6 +63,7 @@ Show HTTP2Error where
   show ConnectionNotDraining = "HTTP/2 connection has not begun draining"
   show ConnectionPoolClosed = "HTTP/2 connection pool is closed"
   show (ConnectionPoolFailure stage) = "HTTP/2 pool failure: " ++ stage
+  show StreamCapacityUnavailable = "HTTP/2 peer stream capacity unavailable"
   show PooledConnectionBusy = "HTTP/2 pooled connection retains streams"
   show PingInProgress = "HTTP/2 health probe already pending"
   show PingSequenceExhausted = "HTTP/2 health probe sequence exhausted"

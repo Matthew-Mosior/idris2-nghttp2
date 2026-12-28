@@ -25,6 +25,8 @@ record LifeState where
   streams : List Tracked
   highestPeer : Int32
   eof : Bool
+  settingsReceived : Bool
+  maxConcurrent : Nat
   changed : Deferred World ()
 
 ||| Shared lifecycle owned by the connection supervisor and native owner.
@@ -39,7 +41,7 @@ export
 newLifecycle : F1 World Lifecycle
 newLifecycle t =
   let changed # t := deferred1 t
-      ref # t := ref1 (MkLifeState False Nothing Nothing [] 0 False changed) t
+      ref # t := ref1 (MkLifeState False Nothing Nothing [] 0 False False 4294967295 changed) t
    in MkLifecycle ref # t
 
 ||| Translate the private state to an immutable public snapshot.
@@ -52,6 +54,7 @@ statusOf st =
                   (Nothing, Nothing) => AcceptingStreams
                   _ => DrainingStreams
    in MkConnectionStatus phase st.localInfo st.peerInfo (length st.streams) st.eof
+                         st.settingsReceived st.maxConcurrent
 
 ||| Read a snapshot and the exact notification generation it belongs to.
 |||
@@ -239,4 +242,20 @@ observeClosure life ev = case ev.metadata.kind of
   StreamEnded =>
     updateLifecycle life $ \st =>
       {streams := filter (\x => x.stream /= ev.metadata.stream) st.streams} st
+  _ => unit1
+
+||| Capture peer concurrency changes before delivering control events.
+||| A SETTINGS acknowledgement does not establish the initial peer settings.
+|||
+export
+observeSettings : Lifecycle -> OwnedEvent -> F1 World ()
+observeSettings life ev = case (ev.metadata.kind, ev.metadata.frame) of
+  (SettingReceived, SettingsFrame) =>
+    if ev.metadata.code == 3 && ev.metadata.flags `mod` 2 == 0
+      then updateLifecycle life $ \st => {maxConcurrent := cast ev.metadata.auxiliary} st
+      else unit1
+  (FrameReceived, SettingsFrame) =>
+    if ev.metadata.flags `mod` 2 == 0
+      then updateLifecycle life $ \st => {settingsReceived := True} st
+      else unit1
   _ => unit1

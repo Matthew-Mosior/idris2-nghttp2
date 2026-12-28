@@ -20,6 +20,7 @@ import Network.HTTP2.Internal.Buffer
 public export
 data Command : Role -> Type -> Type where
   OpenRequest : List Header -> BodyMode -> Command Client StreamId
+  OpenRequestWithinCapacity : List Header -> BodyMode -> Command Client StreamId
   Respond : StreamId -> List Header -> BodyMode -> Command Server ()
   Trailers : StreamId -> List Header -> Command role ()
   WriteData : StreamId -> List Bits8 -> DataEnd -> Command role ()
@@ -47,6 +48,7 @@ headerBudget hs = length hs <= 128 &&
 export
 admissible : Command role a -> Bool
 admissible (OpenRequest hs _) = headerBudget hs
+admissible (OpenRequestWithinCapacity hs _) = headerBudget hs
 admissible (Respond _ hs _) = headerBudget hs
 admissible (Trailers _ hs) = headerBudget hs
 admissible (WriteData _ bytes _) = length bytes <= 16384
@@ -59,6 +61,7 @@ export
 execute : Session role -> CArrayS World 16384 Bits8 -> Command role a
        -> F1 World (Either NGHTTP2Error a)
 execute s buf (OpenRequest hs mode) = submitRequest s hs mode
+execute s buf (OpenRequestWithinCapacity hs mode) = submitRequest s hs mode
 execute s buf (Respond sid hs mode) = submitResponse s sid hs mode
 execute s buf (Trailers sid hs) = submitTrailers s sid hs
 execute s buf (WriteData sid bytes end) = \t =>
