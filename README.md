@@ -201,8 +201,8 @@ pack build
 ```
 
 `nghttp2-async` depends on the low-level bindings, `async`, `cptr`,
-`ref1` and `elin`. Its test package also uses `async-posix`. The
-low-level package has no new dependencies.
+`ref1`, `elin`, `posix` and `resource-pool`. Its test package also uses
+`async-posix`.
 
 ```mermaid
 flowchart TD
@@ -233,6 +233,18 @@ partial I/O and prevents reuse of an in-flight array.
 
 See [asynchronous driver contracts](docs/async.md) for the transport
 interface, command semantics, queue limits and scope requirements.
+
+### Client connection pooling
+
+`Network.HTTP2.Pool` provides bounded, reusable managed client connections
+using `idris2-resource-pool`. A successful checkout preserves the native
+session and its asynchronous driver for subsequent requests. Connections
+that are draining, failed or retain unreleased streams are not reused.
+Checkouts are cancellation-aware, and the transport factory owns
+establishment and cleanup.
+
+See [connection pooling](docs/pooling.md) for the API, ownership rules,
+capacity management and GOAWAY behavior.
 
 ## Testing
 

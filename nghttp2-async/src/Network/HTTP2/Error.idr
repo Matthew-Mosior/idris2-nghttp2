@@ -26,6 +26,9 @@ data HTTP2Error
   | ManagedStreamCanceled Int32
   | ConnectionDraining
   | ConnectionNotDraining
+  | ConnectionPoolClosed
+  | ConnectionPoolFailure String
+  | PooledConnectionBusy
 
 ||| Render driver errors without exposing payload contents.
 |||
@@ -52,3 +55,6 @@ Show HTTP2Error where
   show (ManagedStreamCanceled sid) = "HTTP/2 stream canceled: " ++ show sid
   show ConnectionDraining = "HTTP/2 connection is draining"
   show ConnectionNotDraining = "HTTP/2 connection has not begun draining"
+  show ConnectionPoolClosed = "HTTP/2 connection pool is closed"
+  show (ConnectionPoolFailure stage) = "HTTP/2 pool failure: " ++ stage
+  show PooledConnectionBusy = "HTTP/2 pooled connection retains streams"

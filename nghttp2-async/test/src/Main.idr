@@ -814,6 +814,168 @@ unexpectedEOF = do
     Left (There (Here PeerEOF)) => pure ()
     _ => throw InvalidState
 
+||| Serve repeated requests over one transport until its pool worker stops.
+|||
+poolServer : Transport Poll [NGHTTP2Error, HTTP2Error] -> TestAsync ()
+poolServer transport =
+  withManagedDriver Server transport defaultDispatchLimits discard loop
+  where
+    ||| Complete and release each request before accepting another one.
+    |||
+    loop : Connection Server Poll [NGHTTP2Error, HTTP2Error]
+        -> ManagedDispatcher Server -> TestAsync ()
+    loop c d = do
+      next <- acceptManagedStreamOrDrain d
+      case next of
+        Nothing => drainManagedConnection c d
+        Just sid => do
+          managedHeaders d sid
+          command c (Respond sid [header ":status" "200"] StreamingBody)
+          command c (WriteData sid [1,2,3] EndStream)
+          flush c
+          code <- managedEnd d sid
+          ensure (code == 0)
+          loop c d
+
+||| Count transport establishment and destruction around a scoped memory pair.
+|||
+poolFactory : Ref World Nat -> Ref World Nat
+           -> TransportFactory Poll [NGHTTP2Error, HTTP2Error]
+poolFactory opened closed use = do
+  (clientWire, serverWire) <- memoryPair
+  bracket
+    (start (poolServer serverWire))
+    (\_ => do
+      lift1 (casupdate1 opened (\n => (S n, ())))
+      use clientWire)
+    (\f => do
+      cancel f
+      _ <- join f
+      lift1 (casupdate1 closed (\n => (S n, ()))))
+
+||| Make one request and verify that its managed stream is fully released.
+|||
+poolRequest : Connection Client Poll [NGHTTP2Error, HTTP2Error]
+           -> ManagedDispatcher Client -> TestAsync StreamId
+poolRequest c d = do
+  sid <- openManagedStream c d
+    [header ":method" "GET", header ":scheme" "http",
+     header ":authority" "localhost", header ":path" "/pooled"] NoBody
+  flush c
+  bytes <- managedResponse d sid []
+  ensure (bytes == [1,2,3])
+  pure sid
+
+||| Cancel a checkout waiter while the only permit is held by another borrower.
+|||
+cancelPoolWaiter : ConnectionPool Poll [NGHTTP2Error, HTTP2Error] -> TestAsync ()
+cancelPoolWaiter pool =
+  withPooledConnection pool $ \_,_ => do
+    entered <- lift1 once1
+    let waiting : TestAsync () = do
+          lift1 (putOnce1 entered ())
+          withPooledConnection pool (\_,_ => throw InvalidState)
+    bracket (start waiting)
+      (\f => do
+        awaitOnce entered
+        cede
+        cancel f
+        result <- join f
+        case result of
+          Canceled => pure ()
+          _ => throw InvalidState)
+      (\f => do
+        cancel f
+        _ <- join f
+        pure ())
+
+||| Cancel an active borrower and require a new transport on the next checkout.
+|||
+cancelPoolBorrower : ConnectionPool Poll [NGHTTP2Error, HTTP2Error] -> TestAsync ()
+cancelPoolBorrower pool = do
+  entered <- lift1 once1
+  gate <- bqueueOf () 1
+  let borrower : TestAsync () = withPooledConnection pool $ \_,_ => do
+        lift1 (putOnce1 entered ())
+        dequeue gate
+  bracket (start borrower)
+    (\f => do
+      awaitOnce entered
+      cancel f
+      result <- join f
+      case result of
+        Canceled => pure ()
+        _ => throw InvalidState)
+    (\f => do
+      cancel f
+      _ <- join f
+      pure ())
+
+||| Verify real stream-ID reuse, retirement after GOAWAY and canceled checkout.
+|||
+poolRoundTrip : TestAsync ()
+poolRoundTrip = do
+  opened <- lift1 (ref1 (the Nat 0))
+  closed <- lift1 (ref1 (the Nat 0))
+  withConnectionPool 1 (poolFactory opened closed) defaultDispatchLimits discard $ \pool => do
+    first <- withPooledConnection pool poolRequest
+    second <- withPooledConnection pool poolRequest
+    ensure (first.streamId == 1 && second.streamId == 3)
+    count <- lift1 (read1 opened)
+    ensure (count == 1)
+    cancelPoolWaiter pool
+    third <- withPooledConnection pool poolRequest
+    ensure (third.streamId == 5)
+    withPooledConnection pool $ \c,_ => do
+      _ <- beginDrain c
+      flush c
+    fresh <- withPooledConnection pool poolRequest
+    ensure (fresh.streamId == 1)
+    count <- lift1 (read1 opened)
+    destroyed <- lift1 (read1 closed)
+    ensure (count == 2 && destroyed == 1)
+    cancelPoolBorrower pool
+    replacement <- withPooledConnection pool poolRequest
+    ensure (replacement.streamId == 1)
+    count <- lift1 (read1 opened)
+    destroyed <- lift1 (read1 closed)
+    ensure (count == 3 && destroyed == 2)
+    failed <- attempt (the (TestAsync ())
+      (withPooledConnection pool (\_,_ => throw InvalidState)))
+    case failed of
+      Left (Here InvalidState) => pure ()
+      _ => throw InvalidState
+    afterFailure <- withPooledConnection pool poolRequest
+    ensure (afterFailure.streamId == 1)
+  totalOpened <- lift1 (read1 opened)
+  totalClosed <- lift1 (read1 closed)
+  ensure (totalOpened == 4 && totalOpened == totalClosed)
+
+||| Permit recovery after a failure before a transport becomes ready.
+|||
+poolStartupFailure : TestAsync ()
+poolStartupFailure = do
+  opened <- lift1 (ref1 (the Nat 0))
+  closed <- lift1 (ref1 (the Nat 0))
+  calls <- lift1 (ref1 (the Nat 0))
+  let factory : TransportFactory Poll [NGHTTP2Error, HTTP2Error] =
+        \use => do
+          call <- lift1 (casupdate1 calls (\n => (S n, n)))
+          case call of
+            Z => throw InvalidState
+            S _ => poolFactory opened closed use
+  withConnectionPool 1 factory defaultDispatchLimits discard $ \pool => do
+    failed <- attempt (the (TestAsync ())
+      (withPooledConnection pool (\_,_ => pure ())))
+    case failed of
+      Left (Here InvalidState) => pure ()
+      _ => throw InvalidState
+    sid <- withPooledConnection pool poolRequest
+    ensure (sid.streamId == 1)
+  totalOpened <- lift1 (read1 opened)
+  totalClosed <- lift1 (read1 closed)
+  ensure (totalOpened == 1 && totalClosed == 1)
+
 ||| Run the asynchronous HTTP/2 tests through the POSIX event loop.
 |||
 main : IO ()
@@ -834,7 +996,9 @@ main = simpleApp $ do
     gracefulRoundTrip
     cutoffRoundTrip
     gracefulEOF
-    unexpectedEOF))
+    unexpectedEOF
+    poolRoundTrip
+    poolStartupFailure))
   case result of
     Right () => liftIO (putStrLn "PASS: nghttp2 asynchronous driver tests")
     Left (Here e) => liftIO (putStrLn ("FAIL: " ++ show e) >> exitFailure)

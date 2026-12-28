@@ -7,3 +7,4 @@ import public Network.HTTP2.Command
 import public Network.HTTP2.Lifecycle
 import public Network.HTTP2.Connection
 import public Network.HTTP2.Dispatch
+import public Network.HTTP2.Pool

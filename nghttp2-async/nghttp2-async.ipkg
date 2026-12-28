@@ -11,6 +11,8 @@ depends    = base
            , cptr
            , ref1
            , elin
+           , posix
+           , resource-pool
 modules    = Network.HTTP2
            , Network.HTTP2.Transport
            , Network.HTTP2.Error
@@ -20,4 +22,5 @@ modules    = Network.HTTP2
            , Network.HTTP2.Internal.Lifecycle
            , Network.HTTP2.Connection
            , Network.HTTP2.Dispatch
+           , Network.HTTP2.Pool
            , Network.HTTP2.Internal.Buffer

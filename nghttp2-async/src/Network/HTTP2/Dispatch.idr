@@ -868,3 +868,11 @@ drainManagedConnection : Has NGHTTP2Error es => Has HTTP2Error es
                       => Connection role e es -> ManagedDispatcher role
                       -> Async e es ()
 drainManagedConnection c (MkManaged d) = drainMultiplexedConnection c d
+
+||| Check whether a managed dispatcher retains any streams or credit work.
+||| A stopped dispatcher is never a candidate for connection reuse.
+|||
+export
+managedDispatcherIdle : ManagedDispatcher role -> Async e es Bool
+managedDispatcherIdle (MkManaged d) =
+  lift1 (transition d (\st => Keep (not st.stopped && null st.slots)))
