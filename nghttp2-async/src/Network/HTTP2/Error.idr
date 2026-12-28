@@ -17,6 +17,8 @@ data HTTP2Error
   | InvalidBufferRange
   | EventCopyMismatch
   | FlushInProgress
+  | OutboundWriteInProgress Int32
+  | OutboundQueueFull
   | DispatcherClosed
   | DispatchCapacityExceeded
   | StreamQueueFull Int32
@@ -52,6 +54,8 @@ Show HTTP2Error where
   show InvalidBufferRange = "Invalid HTTP/2 buffer range"
   show EventCopyMismatch = "HTTP/2 event payload length mismatch"
   show FlushInProgress = "HTTP/2 flush already pending"
+  show (OutboundWriteInProgress sid) = "HTTP/2 outbound operation already pending: " ++ show sid
+  show OutboundQueueFull = "HTTP/2 outbound operation queue full"
   show DispatcherClosed = "HTTP/2 stream dispatcher is closed"
   show DispatchCapacityExceeded = "HTTP/2 stream capacity exceeded"
   show (StreamQueueFull sid) = "HTTP/2 stream queue full: " ++ show sid

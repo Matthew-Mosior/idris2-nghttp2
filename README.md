@@ -67,15 +67,16 @@ version or build a maintained nghttp2 release from source. Some older
 distributions ship an incompatible version.
 
 ```sh
-cd nghttp2
-pack build
+make -C nghttp2/support
+(cd nghttp2 && pack build)
 ```
 
-The native library is built in `nghttp2/support/`. The installation hook copies
-it into the installed Idris2 package. Each test package uses its own
-`support/Makefile` to copy the shared library into its Chez executable
-application directory. The asynchronous package reuses the native shim
-from `nghttp2/support/` and does not build a separate C shim.
+The native library is built in `nghttp2/support/`. Use
+`make -C nghttp2/support install` with the same Idris2 executable used
+for the package to install the native library in its package lib directory.
+Each test package uses its support Makefile to copy the shared library into
+its Chez executable application directory. The asynchronous package reuses
+the native shim from `nghttp2/support/` and does not build a separate C shim.
 
 The library uses `cptr`, `ref1` and `elin`. Use a Pack collection
 containing the current `cptr` array unwrapping API.
@@ -89,7 +90,7 @@ containing the current `cptr` array unwrapping API.
 - Ordered HTTP/2 headers with optional HPACK never-index marking.
 - Bounded, owned events for headers, DATA, control frames and stream
   lifecycle notifications.
-- Deferred, resumable outbound DATA providers.
+- Deferred, resumable outbound DATA providers and exact provider state.
 - Explicit stream and connection flow control.
 - SETTINGS, RST_STREAM, PING, trailing headers and GOAWAY.
 
@@ -131,7 +132,7 @@ and manages transport I/O independently.
 | | `receive`, `send`, `wantRead`, `wantWrite` |
 | | `peekEvent`, `copyEvent`, `discardEvent` |
 | | `submitRequest`, `submitResponse`, `submitTrailers` |
-| | `writeData`, `finishBody`, `bodyReady`, `trailersReady` |
+| | `writeData`, `finishBody`, `bodyReady`, `trailersReady`, `outboundState` |
 | | `consume`, `consumeConnection`, `submitSetting` |
 | | `resetStream`, `submitPing`, `submitGoAway`, `lastPeerStream` |
 | `System.NGHTTP2.Prim` | Raw, unsafe C FFI |
@@ -223,6 +224,8 @@ flowchart TD
 | `Network.HTTP2.Event` | `OwnedEvent`, `EventSink` |
 | `Network.HTTP2.Error` | `HTTP2Error` |
 | `Network.HTTP2.Connection` | `Connection`, `withDriver`, `command`, `flush` |
+| | `writeDataAsync`, `finishBodyAsync`, `submitTrailersAsync` |
+| | `awaitBodyWritable`, `awaitTrailersWritable` |
 
 `withDriver` accepts an already connected, cancellation-aware byte
 transport and a synchronous, nonblocking event sink. Its callback
@@ -233,6 +236,9 @@ partial I/O and prevents reuse of an in-flight array.
 
 See [asynchronous driver contracts](docs/async.md) for the transport
 interface, command semantics, queue limits and scope requirements.
+
+See [asynchronous outbound streaming](docs/outbound-streaming.md) for
+bounded DATA scheduling, backpressure and cancellation-aware writes.
 
 ### Client connection pooling
 
@@ -272,8 +278,8 @@ To rebuild just a test executable using its own package file:
 ```
 
 The native C tests remain in `nghttp2/test/`. Run them separately with
-`make -C nghttp2 test-c`. Each package also supports `make clean` to
-remove its local build output.
+`make -C nghttp2/support test-c`. The repository root supports `make clean`
+to remove local build output.
 
 Native tests exercise two memory-connected sessions, fragmented output,
 concurrent streams, full-duplex DATA, manual window updates, isolated

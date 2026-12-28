@@ -24,6 +24,18 @@ data BodyMode = NoBody | StreamingBody
 public export
 data DataEnd = MoreData | EndStream | BeforeTrailers
 
+||| Native outbound producer state, independent of transport delivery.
+||| Buffered and AwaitingTrailers denote temporary backpressure.
+|||
+public export
+data OutboundState
+  = BodyWritable
+  | BodyBuffered
+  | BodyEnding
+  | BodyAwaitingTrailers
+  | BodyTrailersWritable
+  | BodyEnded
+
 ||| The HTTP/2 wire error codes, with unknown values preserved.
 |||
 public export

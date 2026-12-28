@@ -16,6 +16,7 @@ API remains available for applications that need direct driver control.
 | `pooledStreamStatus` | Inspect peer SETTINGS and GOAWAY |
 | `writePooledData`, `finishPooledBody` | Send request DATA |
 | `pooledBodyReady`, `pooledTrailersReady` | Check outbound readiness |
+| `awaitPooledBodyWritable`, `awaitPooledTrailersWritable` | Await readiness |
 | `sendPooledTrailers` | Submit request trailers |
 
 ```idris
@@ -109,3 +110,6 @@ physical workers before releasing connection permits.
 
 See [exclusive connection pooling](pooling.md) and
 [keepalive and health monitoring](keepalive.md).
+
+See [asynchronous outbound streaming](outbound-streaming.md) for scheduled
+DATA, EOF and trailer operations that await native capacity automatically.

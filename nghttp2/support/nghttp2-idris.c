@@ -29,7 +29,7 @@ typedef struct body {
     struct body *next;
     int32_t stream;
     size_t len, pos;
-    int end, finished, trailing, deferred;
+    int end, finished, trailing, deferred, resetting;
     uint8_t bytes[H2_CHUNK];
 } body;
 
@@ -564,7 +564,7 @@ int32_t idris_h2_trailers(idris_h2_session *s, int32_t stream)
     int rc = submission_ready(s);
     if (rc) return rc;
     body *b = find_body(s, stream);
-    if (!b || !b->trailing) return IDRIS_H2_STATE;
+    if (!b || b->resetting || !b->trailing) return IDRIS_H2_STATE;
     for (size_t i = 0; i < s->header_count; i++)
         if (s->headers[i].name[0] == ':') return IDRIS_H2_INVALID;
     rc = nghttp2_submit_trailer(s->native, stream, s->headers, s->header_count);
@@ -582,7 +582,7 @@ int32_t idris_h2_write_data(idris_h2_session *s, int32_t stream,
     if (stream <= 0 || n > H2_CHUNK || (!data && n) ||
         end < 0 || end > 2 || (!n && !end)) return IDRIS_H2_INVALID;
     body *b = find_body(s, stream);
-    if (!b || b->finished || b->end) return IDRIS_H2_STATE;
+    if (!b || b->resetting || b->finished || b->end) return IDRIS_H2_STATE;
     if (b->pos != b->len) return IDRIS_H2_BUSY;
     if (n) memcpy(b->bytes, data, (size_t)n);
     b->pos = 0;
@@ -600,13 +600,27 @@ int32_t idris_h2_write_data(idris_h2_session *s, int32_t stream,
     return 0;
 }
 
+/* Distinguish temporary backpressure from irreversible body termination. */
+int32_t idris_h2_body_state(idris_h2_session *s, int32_t stream)
+{
+    int rc = active(s);
+    if (rc) return rc;
+    body *b = find_body(s, stream);
+    if (!b || b->resetting) return IDRIS_H2_STATE;
+    if (b->trailing) return IDRIS_H2_BODY_TRAILERS_READY;
+    if (b->finished) return IDRIS_H2_BODY_ENDED;
+    if (b->end == 2) return IDRIS_H2_BODY_AWAITING_TRAILERS;
+    if (b->end == 1) return IDRIS_H2_BODY_ENDING;
+    return b->pos == b->len ? IDRIS_H2_BODY_WRITABLE : IDRIS_H2_BODY_BUFFERED;
+}
+
 /* Report producer readiness, not peer delivery. */
 int32_t idris_h2_body_ready(idris_h2_session *s, int32_t stream)
 {
     int rc = active(s);
     if (rc) return rc;
     body *b = find_body(s, stream);
-    if (!b) return IDRIS_H2_STATE;
+    if (!b || b->resetting) return IDRIS_H2_STATE;
     return !b->end && !b->finished && b->pos == b->len;
 }
 
@@ -616,7 +630,7 @@ int32_t idris_h2_trailers_ready(idris_h2_session *s, int32_t stream)
     int rc = active(s);
     if (rc) return rc;
     body *b = find_body(s, stream);
-    if (!b) return IDRIS_H2_STATE;
+    if (!b || b->resetting) return IDRIS_H2_STATE;
     return b->trailing;
 }
 
@@ -659,7 +673,12 @@ int32_t idris_h2_reset(idris_h2_session *s, int32_t stream, uint32_t code)
     int rc = submission_ready(s);
     if (rc) return rc;
     if (stream <= 0) return IDRIS_H2_INVALID;
-    return nghttp2_submit_rst_stream(s->native, NGHTTP2_FLAG_NONE, stream, code);
+    rc = nghttp2_submit_rst_stream(s->native, NGHTTP2_FLAG_NONE, stream, code);
+    if (!rc) {
+        body *b = find_body(s, stream);
+        if (b) b->resetting = 1;
+    }
+    return rc;
 }
 
 /* Queue an eight-byte PING. */

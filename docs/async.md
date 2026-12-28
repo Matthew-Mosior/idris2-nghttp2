@@ -42,10 +42,12 @@ a session pointer. The input array is handed from the reader to the
 owner until consumption is complete. The output array is handed from
 the owner to the writer until every byte has been accepted.
 
-The owner handles one inbox message per turn and attempts at most one
-new serialization when the output array is free. A zero send does not
-trigger a spin loop. Further progress can be triggered by input,
-commands or a writer acknowledgement.
+The owner handles inbox messages, attempts serialization when the output
+array is free, and services pending outbound operations. It repeats a
+serialization attempt without reading the inbox only after staging new
+output while the writer is idle. A zero send does not trigger a spin
+loop. Further progress can be triggered by input, commands or a writer
+acknowledgement.
 
 Resources per connection:
 
@@ -60,6 +62,7 @@ Resources per connection:
 | Writer handoff queue | 1 fragment |
 | Child completion queue | 4 outcomes |
 | Pending flush | 1 |
+| Scheduled outbound operations | 256, at most one per stream |
 
 Outbound header commands are screened for field and character counts
 before admission. The native layer separately enforces actual encoded
@@ -156,3 +159,6 @@ caps each transport write to seven bytes. The tests exercise initial
 SETTINGS, request/response, DATA and trailers, partial writes, typed
 command rejection, zero-progress writes, oversized read counts and
 escaped connection handles.
+
+See [asynchronous outbound streaming](outbound-streaming.md) for scheduled
+DATA and trailers, producer readiness and cancellation semantics.

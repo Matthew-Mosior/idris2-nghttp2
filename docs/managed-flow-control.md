@@ -16,9 +16,10 @@ manual dequeue API.
 | abortManagedStream | Discard pending events and schedule CANCEL |
 | releaseManagedStream | Release a closed stream after credit acknowledgement |
 
-Use command and flush for outbound operations. Keep the connection and
-its managed dispatcher paired. As before, supervise all application
-stream tasks inside the driver callback.
+Use [scheduled outbound operations](outbound-streaming.md) for DATA and
+trailers, or command and flush for explicit native control. Keep the
+connection and its managed dispatcher paired. As before, supervise all
+application stream tasks inside the driver callback.
 
 ```idris
 readOne : Has HTTP2Error es => ManagedDispatcher role -> StreamId

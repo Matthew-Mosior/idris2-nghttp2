@@ -136,6 +136,12 @@ export
 %foreign "C:idris_h2_write_data, nghttp2-idris"
 prim__writeData : AnyPtr -> Int32 -> AnyPtr -> Bits64 -> Int32 -> PrimIO Int32
 
+||| Inspect the exact outbound provider state. Raw, unsafe FFI.
+|||
+export
+%foreign "C:idris_h2_body_state, nghttp2-idris"
+prim__bodyState : AnyPtr -> Int32 -> PrimIO Int32
+
 ||| Inspect body producer readiness. Raw, unsafe FFI.
 |||
 export

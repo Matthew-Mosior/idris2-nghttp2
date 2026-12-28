@@ -26,4 +26,5 @@ modules    = Network.HTTP2
            , Network.HTTP2.Keepalive
            , Network.HTTP2.Health
            , Network.HTTP2.Internal.Ping
+           , Network.HTTP2.Internal.Outbound
            , Network.HTTP2.Internal.Buffer

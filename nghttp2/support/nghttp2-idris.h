@@ -28,6 +28,16 @@ enum {
     IDRIS_H2_GOAWAY_SENT = 8
 };
 
+/* Native outbound provider states, excluding negative error results. */
+enum {
+    IDRIS_H2_BODY_WRITABLE = 0,
+    IDRIS_H2_BODY_BUFFERED = 1,
+    IDRIS_H2_BODY_ENDING = 2,
+    IDRIS_H2_BODY_AWAITING_TRAILERS = 3,
+    IDRIS_H2_BODY_TRAILERS_READY = 4,
+    IDRIS_H2_BODY_ENDED = 5
+};
+
 const char *idris_h2_version(void);
 uint32_t idris_h2_version_number(void);
 uint32_t idris_h2_abi_version(void);
@@ -53,6 +63,7 @@ int32_t idris_h2_response(idris_h2_session *s, int32_t stream, int32_t body);
 int32_t idris_h2_trailers(idris_h2_session *s, int32_t stream);
 int32_t idris_h2_write_data(idris_h2_session *s, int32_t stream,
                            const uint8_t *data, uint64_t n, int32_t end);
+int32_t idris_h2_body_state(idris_h2_session *s, int32_t stream);
 int32_t idris_h2_body_ready(idris_h2_session *s, int32_t stream);
 int32_t idris_h2_trailers_ready(idris_h2_session *s, int32_t stream);
 int32_t idris_h2_consume(idris_h2_session *s, int32_t stream, uint64_t n);

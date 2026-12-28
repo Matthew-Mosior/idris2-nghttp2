@@ -89,6 +89,12 @@ stream. Before submitting trailers, drive send until trailersReady is
 true. Outbound data is copied, not borrowed, and no delivery guarantee
 is implied by a successful write.
 
+`outboundState` distinguishes a writable or buffered DATA provider from
+an ending body, EOF-before-trailers awaiting serialization, a writable
+trailer slot or an ended provider. An absent or locally reset provider
+returns `InvalidState`. The [asynchronous scheduler](outbound-streaming.md)
+uses this query to wait only for temporary backpressure.
+
 ## Flow control and multi-stream cancellation
 
 Automatic WINDOW_UPDATE is disabled. Draining a DATA event does not

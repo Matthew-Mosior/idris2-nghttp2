@@ -13,6 +13,7 @@ import Network.HTTP2.Event
 import public Network.HTTP2.Health
 import Network.HTTP2.Internal.Buffer
 import Network.HTTP2.Internal.Lifecycle
+import Network.HTTP2.Internal.Outbound
 import Network.HTTP2.Internal.Ping
 import public Network.HTTP2.Lifecycle
 import Network.HTTP2.Transport
@@ -36,6 +37,7 @@ data Message : Role -> Type where
   EndOfInput : Message role
   Invoke : Command role a -> Once World (CommandResult a)
         -> Message role
+  ScheduleWrite : WriteTicket -> Message role
   StartDrain : Once World (CommandResult GoAwayInfo) -> Message role
   Flush : Once World (Either HTTP2Error ()) -> Message role
 
@@ -331,6 +333,7 @@ record OwnerState where
   constructor MkOwnerState
   busy : Bool
   pending : Maybe (Once World (Either HTTP2Error ()))
+  writes : List WriteTicket
 
 ||| The channels used by the owner without exposing a concrete queue type.
 |||
@@ -360,10 +363,10 @@ offer s wire scratch sink channels state =
           case state.pending of
             Nothing => pure ()
             Just reply => lift1 (putOnce1 reply (Right ()))
-          pure (MkOwnerState False Nothing)
+          pure (MkOwnerState False Nothing state.writes)
         else do
           channels.writeNext n
-          pure (MkOwnerState True state.pending)
+          pure (MkOwnerState True state.pending state.writes)
 
 ||| Execute a native request and track its ID before draining callbacks.
 |||
@@ -439,7 +442,7 @@ handleMessage s input cmdBuf scratch sink channels state (Input n) = do
   channels.releaseRead
   pure state
 handleMessage s input cmdBuf scratch sink channels state Written =
-  pure (MkOwnerState False state.pending)
+  pure (MkOwnerState False state.pending state.writes)
 handleMessage s input cmdBuf scratch sink channels state EndOfInput = do
   status <- lift1 (lifecycleStatus channels.lifecycle)
   case status.phase of
@@ -455,6 +458,9 @@ handleMessage s input cmdBuf scratch sink channels state (Invoke cmd reply) = do
   drain s scratch sink
   lift1 (putOnce1 reply rc)
   pure state
+handleMessage s input cmdBuf scratch sink channels state (ScheduleWrite ticket) = do
+  queued <- lift1 (admitWrite state.writes ticket)
+  pure (MkOwnerState state.busy state.pending queued)
 handleMessage s input cmdBuf scratch sink channels state (StartDrain reply) = do
   rc <- lift1 (startDrain s channels.lifecycle)
   drain s scratch sink
@@ -462,13 +468,15 @@ handleMessage s input cmdBuf scratch sink channels state (StartDrain reply) = do
   pure state
 handleMessage s input cmdBuf scratch sink channels state (Flush reply) =
   case state.pending of
-    Nothing => pure (MkOwnerState state.busy (Just reply))
+    Nothing => pure (MkOwnerState state.busy (Just reply) state.writes)
     Just _ => do
       lift1 (putOnce1 reply (Left FlushInProgress))
       pure state
 
 ||| The sole native session owner.
-||| Try serialization once per inbox turn to avoid deferred-output spinning.
+||| Scan pending writes after serialization or a new inbox event.
+||| Retry without reading only after staging new output on an idle writer.
+||| A blocked producer never makes the owner spin.
 |||
 ownerLoop : {scratchSize : Nat} -> Has NGHTTP2Error es
          => Has HTTP2Error es
@@ -477,9 +485,16 @@ ownerLoop : {scratchSize : Nat} -> Has NGHTTP2Error es
          -> OwnerState -> Async e es ()
 ownerLoop s input output cmdBuf scratch sink channels state = do
   ready <- offer s output scratch sink channels state
-  msg <- channels.next
-  next <- handleMessage s input cmdBuf scratch sink channels ready msg
-  ownerLoop s input output cmdBuf scratch sink channels next
+  (waiting, progressed) <- lift1 (serviceWrites s cmdBuf ready.writes)
+  let scheduled : OwnerState
+      scheduled = MkOwnerState ready.busy ready.pending waiting
+  if progressed then drain s scratch sink else pure ()
+  if progressed && not scheduled.busy
+    then ownerLoop s input output cmdBuf scratch sink channels scheduled
+    else do
+      msg <- channels.next
+      next <- handleMessage s input cmdBuf scratch sink channels scheduled msg
+      ownerLoop s input output cmdBuf scratch sink channels next
 
 ||| Recover the application outcome and propagate its typed errors.
 |||
@@ -530,6 +545,87 @@ acquireCommand c cmd = do
     case result of
       Left outcome => appResult outcome
       Right () => throw DriverClosed
+
+||| Resolve admission and native results of scheduled outbound operations.
+|||
+resolveWrite : Has HTTP2Error es => Has NGHTTP2Error es
+            => WriteResult -> Async e es ()
+resolveWrite (WriteRejected err) = throw err
+resolveWrite (WriteNative (Left err)) = throw err
+resolveWrite (WriteNative (Right ())) = pure ()
+
+||| Wait for a ticket while supervising closure and mailbox submission.
+||| Cancellation withdraws the ticket before a later native claim can win.
+|||
+runScheduled : Has HTTP2Error es => Has NGHTTP2Error es
+            => Connection role e es -> WriteTicket -> Async e es ()
+runScheduled c@(MkConnection _ _ post) ticket = do
+  done <- bqueueOf (Either (Outcome es WriteResult) ()) 2
+  let sender : Async e es WriteResult =
+        guaranteeCase
+          (post (ScheduleWrite ticket) >> awaitOnce (writeReply ticket))
+          (enqueue done . Left)
+  let watcher : Async e es () = awaitClosed c >> enqueue done (Right ())
+  withDriverChild sender $ withDriverChild watcher $ do
+    result <- onCancel (dequeue done) (lift1 (withdrawWrite ticket))
+    case result of
+      Left outcome => resolveWrite !(appResult outcome)
+      Right () => throw DriverClosed
+
+||| Scope one scheduled operation, with withdrawal on every exit path.
+|||
+scheduleWrite : Has HTTP2Error es => Has NGHTTP2Error es
+             => Connection role e es -> WriteOperation -> Async e es ()
+scheduleWrite c op = do
+  ensureOpen c
+  case validateWrite op of
+    Left err => throw err
+    Right () =>
+      bracket (lift1 (newWriteTicket op)) (runScheduled c)
+        (\ticket => lift1 (withdrawWrite ticket))
+
+||| Stage one DATA fragment asynchronously, waiting for native buffer capacity.
+||| The fragment must contain at most 16384 bytes. An empty MoreData is invalid.
+||| Success means native acceptance, not peer delivery.
+||| A cancellation after native admission cannot retract accepted DATA.
+|||
+export
+writeDataAsync : Has HTTP2Error es => Has NGHTTP2Error es
+              => Connection role e es -> StreamId -> List Bits8
+              -> DataEnd -> Async e es ()
+writeDataAsync c sid bytes end = scheduleWrite c (StageData sid bytes end)
+
+||| End a body asynchronously, preserving the order of already accepted DATA.
+||| MoreData is invalid for an empty write.
+|||
+export
+finishBodyAsync : Has HTTP2Error es => Has NGHTTP2Error es
+                => Connection role e es -> StreamId -> DataEnd -> Async e es ()
+finishBodyAsync c sid end = writeDataAsync c sid [] end
+
+||| Submit trailers after the provider has emitted EOF without END_STREAM.
+||| The caller must already have staged BeforeTrailers.
+|||
+export
+submitTrailersAsync : Has HTTP2Error es => Has NGHTTP2Error es
+                   => Connection role e es -> StreamId -> List Header -> Async e es ()
+submitTrailersAsync c sid hs = scheduleWrite c (StageTrailers sid hs)
+
+||| Wait for an empty, open outbound DATA slot without polling.
+||| This is an observation, not a reservation for another command.
+|||
+export
+awaitBodyWritable : Has HTTP2Error es => Has NGHTTP2Error es
+                 => Connection role e es -> StreamId -> Async e es ()
+awaitBodyWritable c sid = scheduleWrite c (WaitBody sid)
+
+||| Wait for EOF-before-trailers to become serializable submission state.
+||| A stream that has not staged BeforeTrailers is an error.
+|||
+export
+awaitTrailersWritable : Has HTTP2Error es => Has NGHTTP2Error es
+                     => Connection role e es -> StreamId -> Async e es ()
+awaitTrailersWritable c sid = scheduleWrite c (WaitTrailers sid)
 
 ||| Inspect health observations without sending a new PING.
 |||
@@ -628,7 +724,7 @@ supervise s transport input output cmdBuf scratch sink use = do
             (enqueue done . Right)
       let owner : Async e es () = guaranteeCase
             (ownerLoop s input output cmdBuf scratch (trackedSink life tracker sink) channels
-                       (MkOwnerState False Nothing))
+                       (MkOwnerState False Nothing []))
             (enqueue done . Right)
       let application : Async e es a = guaranteeCase
             (use c) (enqueue done . Left)

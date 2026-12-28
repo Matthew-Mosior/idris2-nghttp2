@@ -254,6 +254,27 @@ finishBody : Session role -> StreamId -> DataEnd
 finishBody s sid end = withPtr s $ \p =>
   status (prim__writeData p sid.streamId p 0 (endFlag end))
 
+||| Decode the shim's outbound producer state.
+|||
+decodeOutboundState : Int32 -> Either NGHTTP2Error OutboundState
+decodeOutboundState 0 = Right BodyWritable
+decodeOutboundState 1 = Right BodyBuffered
+decodeOutboundState 2 = Right BodyEnding
+decodeOutboundState 3 = Right BodyAwaitingTrailers
+decodeOutboundState 4 = Right BodyTrailersWritable
+decodeOutboundState 5 = Right BodyEnded
+decodeOutboundState _ = Left InvalidState
+
+||| Distinguish backpressure from a completed or reset local body.
+||| A stream without a live outbound DATA provider is an error.
+|||
+export
+outboundState : Session role -> StreamId
+             -> F1 World (Either NGHTTP2Error OutboundState)
+outboundState s sid = withPtr s $ \p,t =>
+  let rc # t := number (prim__bodyState p sid.streamId) t
+   in (rc >>= decodeOutboundState) # t
+
 ||| Check whether a stream can accept another outbound DATA chunk.
 |||
 export

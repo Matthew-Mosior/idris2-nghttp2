@@ -11,6 +11,7 @@ import Network.HTTP2
 import Network.HTTP2.Internal.Buffer
 import Network.HTTP2.Internal.Lifecycle
 import Network.HTTP2.Internal.Ping
+import Network.HTTP2.Internal.Outbound
 import System
 import System.Clock
 
@@ -27,12 +28,11 @@ ensure : Bool -> TestAsync ()
 ensure True = pure ()
 ensure False = throw InvalidState
 
-||| Make memory transports with short writes and bounded byte queues.
-||| Every write copies at most seven bytes, exercising nonzero offsets.
+||| Make a memory pair with a configurable maximum transport fragment.
 |||
-memoryPair : TestAsync (Transport Poll [NGHTTP2Error, HTTP2Error],
-                        Transport Poll [NGHTTP2Error, HTTP2Error])
-memoryPair = do
+memoryPairSized : Bits64 -> TestAsync (Transport Poll [NGHTTP2Error, HTTP2Error],
+                                     Transport Poll [NGHTTP2Error, HTTP2Error])
+memoryPairSized fragment = do
   left <- bqueueOf (List Bits8) 2
   right <- bqueueOf (List Bits8) 2
   let readBytes : TestAsync (List Bits8) -> WireBuffer -> TestAsync Bits64
@@ -43,7 +43,7 @@ memoryPair = do
   let writeBytes : (List Bits8 -> TestAsync ()) -> WireBuffer
                 -> Bits64 -> Bits64 -> TestAsync Bits64
       writeBytes post buf off len = do
-        let n = min len 7
+        let n = min len fragment
         bytes <- eliftEither (readSlice buf (cast off) (cast n))
         post bytes
         pure n
@@ -51,6 +51,13 @@ memoryPair = do
                     (writeBytes (enqueue right)),
         MkTransport (readBytes (dequeue right))
                     (writeBytes (enqueue left)))
+
+||| Make memory transports with short writes and bounded byte queues.
+||| Every write copies at most seven bytes, exercising nonzero offsets.
+|||
+memoryPair : TestAsync (Transport Poll [NGHTTP2Error, HTTP2Error],
+                        Transport Poll [NGHTTP2Error, HTTP2Error])
+memoryPair = memoryPairSized 7
 
 ||| Discard events without claiming DATA flow-control credit.
 |||
@@ -574,13 +581,14 @@ managedClient transport =
     bytes <- managedResponse d live []
     ensure (bytes == [1,2,3])
 
-||| Run both endpoints and propagate the first worker error.
+||| Run both endpoints with configurable wire fragments and propagate errors.
 |||
-managedPair : (Transport Poll [NGHTTP2Error, HTTP2Error] -> TestAsync ())
-           -> (Transport Poll [NGHTTP2Error, HTTP2Error] -> TestAsync ())
-           -> TestAsync ()
-managedPair clientApp serverApp = do
-  (c,s) <- memoryPair
+managedPairSized : Bits64
+                -> (Transport Poll [NGHTTP2Error, HTTP2Error] -> TestAsync ())
+                -> (Transport Poll [NGHTTP2Error, HTTP2Error] -> TestAsync ())
+                -> TestAsync ()
+managedPairSized fragment clientApp serverApp = do
+  (c,s) <- memoryPairSized fragment
   done <- bqueueOf (Outcome [NGHTTP2Error, HTTP2Error] ()) 2
   bracket
     (start (guaranteeCase (clientApp c) (enqueue done)))
@@ -599,6 +607,13 @@ managedPair clientApp serverApp = do
       cancel f
       _ <- join f
       pure ())
+
+||| Run both endpoints using short writes and propagate the first error.
+|||
+managedPair : (Transport Poll [NGHTTP2Error, HTTP2Error] -> TestAsync ())
+           -> (Transport Poll [NGHTTP2Error, HTTP2Error] -> TestAsync ())
+           -> TestAsync ()
+managedPair = managedPairSized 7
 
 ||| Verify overload recovery, cancellation and healthy stream delivery.
 |||
@@ -1346,6 +1361,375 @@ settingsCapacityChecks = do
   final <- lift1 (lifecycleStatus life)
   ensure (streamCapacity 32 final == 0 && permitsNewStreams final)
 
+||| Check that withdrawal and queue limits use one ticket per stream.
+|||
+writeQueueChecks : TestAsync ()
+writeQueueChecks = do
+  first <- lift1 (newWriteTicket (WaitBody (MkStreamId 1)))
+  duplicate <- lift1 (newWriteTicket (WaitBody (MkStreamId 1)))
+  initial <- lift1 (admitWrite [] first)
+  queued <- lift1 (admitWrite initial duplicate)
+  ensure (length queued == 1)
+  rejected <- lift1 (peekOnce1 (writeReply duplicate))
+  case rejected of
+    Just (WriteRejected (OutboundWriteInProgress 1)) => pure ()
+    _ => throw InvalidState
+  lift1 (withdrawWrite first)
+  replacement <- lift1 (newWriteTicket (WaitBody (MkStreamId 1)))
+  next <- lift1 (admitWrite queued replacement)
+  ensure (length next == 1)
+  full <- fill 255 next
+  ensure (length full == 256)
+  extra <- lift1 (newWriteTicket (WaitBody (MkStreamId 999)))
+  stillFull <- lift1 (admitWrite full extra)
+  ensure (length stillFull == 256)
+  rejected <- lift1 (peekOnce1 (writeReply extra))
+  case rejected of
+    Just (WriteRejected OutboundQueueFull) => pure ()
+    _ => throw InvalidState
+  where
+    ||| Fill the remaining queue with distinct stream IDs.
+    |||
+    fill : Nat -> List WriteTicket -> TestAsync (List WriteTicket)
+    fill Z entries = pure entries
+    fill (S n) entries = do
+      ticket <- lift1 (newWriteTicket (WaitBody (MkStreamId (cast (n + 2)))))
+      queued <- lift1 (admitWrite entries ticket)
+      fill n queued
+
+||| Notify after the small peer stream window has been advertised.
+|||
+smallWindowSink : Once World () -> EventSink
+smallWindowSink ready ev t = case ev.metadata.kind of
+  SettingReceived =>
+    if ev.metadata.code == 4 && ev.metadata.auxiliary == 8
+      then let () # t := putOnce1 ready () t in Right () # t
+      else Right () # t
+  _ => Right () # t
+
+||| Consume request DATA and the terminating request trailer.
+|||
+requestTrailers : ManagedDispatcher Server -> StreamId -> List Bits8
+               -> Bool -> TestAsync (List Bits8, Bool)
+requestTrailers d sid bytes seen = do
+  (acc, trailer, done) <- withStreamEvent d sid $ \event => case event of
+    Nothing => throw InvalidState
+    Just ev => case ev.metadata.kind of
+      DataChunk => pure (bytes ++ ev.first, seen, False)
+      HeaderField => pure (bytes,
+        seen || (ev.first == [120,45,101,110,100] && ev.second == [121,101,115]), False)
+      FrameReceived => case ev.metadata.frame of
+        HeadersFrame => pure (bytes, seen, True)
+        _ => pure (bytes, seen, False)
+      _ => pure (bytes, seen, False)
+  if done then pure (acc, trailer) else requestTrailers d sid acc trailer
+
+||| Accept a short request terminated by DATA END_STREAM.
+|||
+requestDataEnd : ManagedDispatcher Server -> StreamId -> List Bits8
+              -> TestAsync (List Bits8)
+requestDataEnd d sid bytes = do
+  (acc, done) <- withStreamEvent d sid $ \event => case event of
+    Nothing => throw InvalidState
+    Just ev => case ev.metadata.kind of
+      DataChunk => pure (bytes ++ ev.first, False)
+      FrameReceived => case ev.metadata.frame of
+        DataFrame => pure (bytes, ev.metadata.flags `mod` 2 == 1)
+        _ => pure (bytes, False)
+      _ => pure (bytes, False)
+  if done then pure acc else requestDataEnd d sid acc
+
+||| Hold first-stream credit while completing an unrelated second stream.
+||| The first stream can resume only when its queued DATA is consumed.
+|||
+backpressureServer : Once World ()
+                  -> Transport Poll [NGHTTP2Error, HTTP2Error] -> TestAsync ()
+backpressureServer allowFirst transport =
+  withManagedDriver Server transport defaultDispatchLimits discard $ \c,d => do
+    command c (SettingUpdate InitialWindowSize 8)
+    flush c
+    first <- acceptManagedStream d
+    second <- acceptManagedStream d
+    managedHeaders d first
+    managedHeaders d second
+    short <- requestDataEnd d second []
+    ensure (short == [7,8,9])
+    command c (Respond second [header ":status" "200"] StreamingBody)
+    finishBodyAsync c second BeforeTrailers
+    submitTrailersAsync c second [header "x-end" "yes"]
+    flush c
+    code <- managedEnd d second
+    ensure (code == 0)
+    awaitOnce allowFirst
+    (bytes, trailer) <- requestTrailers d first [] False
+    ensure (bytes == Data.List.replicate 16 1 ++ [2,3] && trailer)
+    command c (Respond first [header ":status" "200"] NoBody)
+    flush c
+    code <- managedEnd d first
+    ensure (code == 0)
+
+||| Exercise blocked writes, nonblocking sibling scheduling and cancellation.
+||| The canceled fragment must never be staged when WINDOW_UPDATE arrives.
+|||
+backpressureClient : Once World ()
+                  -> Transport Poll [NGHTTP2Error, HTTP2Error] -> TestAsync ()
+backpressureClient allowFirst transport = do
+  window <- lift1 once1
+  committed <- lift1 once1
+  entered <- lift1 once1
+  withManagedDriver Client transport defaultDispatchLimits (smallWindowSink window) $ \c,d => do
+    awaitOnce window
+    first <- openManagedStream c d sharedHeaders StreamingBody
+    second <- openManagedStream c d sharedHeaders StreamingBody
+    writeDataAsync c first (Data.List.replicate 16 1) MoreData
+    let blocked : TestAsync () = do
+          lift1 (putOnce1 entered ())
+          writeDataAsync c first [99] MoreData
+          lift1 (putOnce1 committed ())
+    bracket (start blocked)
+      (\f => do
+        awaitOnce entered
+        writeDataAsync c second [7,8,9] EndStream
+        response <- managedResponse d second []
+        ensure (null response)
+        staged <- lift1 (completedOnce1 committed)
+        ensure (not staged)
+        cancel f
+        result <- join f
+        case result of
+          Canceled => pure ()
+          _ => throw InvalidState)
+      stopTestChild
+    lift1 (putOnce1 allowFirst ())
+    writeDataAsync c first [2,3] MoreData
+    finishBodyAsync c first BeforeTrailers
+    awaitTrailersWritable c first
+    submitTrailersAsync c first [header "x-end" "yes"]
+    response <- managedResponse d first []
+    ensure (null response)
+
+||| Run the real two-stream backpressure scenario over short-write transports.
+|||
+backpressureRoundTrip : TestAsync ()
+backpressureRoundTrip = do
+  allowFirst <- lift1 once1
+  managedPair (backpressureClient allowFirst) (backpressureServer allowFirst)
+
+||| Serve a pooled request with a small receive window and trailing metadata.
+|||
+pooledWriteServer : Transport Poll [NGHTTP2Error, HTTP2Error] -> TestAsync ()
+pooledWriteServer transport =
+  withManagedDriver Server transport defaultDispatchLimits discard $ \c,d => do
+    command c (SettingUpdate InitialWindowSize 8)
+    flush c
+    sid <- acceptManagedStream d
+    managedHeaders d sid
+    (bytes, trailer) <- requestTrailers d sid [] False
+    ensure (bytes == Data.List.replicate 16 1 ++ [2,3] && trailer)
+    command c (Respond sid [header ":status" "200"] StreamingBody)
+    writeDataAsync c sid [4,5,6] EndStream
+    flush c
+    code <- managedEnd d sid
+    ensure (code == 0)
+    never
+
+||| Validate pooled streaming without BodyReady polling or explicit flushing.
+|||
+pooledWriteChecks : TestAsync ()
+pooledWriteChecks = do
+  ready <- lift1 once1
+  withMultiplexedPool 1 (sharedFactory pooledWriteServer)
+      defaultDispatchLimits (smallWindowSink ready) $ \pool =>
+    withPooledStream pool sharedHeaders StreamingBody $ \stream => do
+      awaitOnce ready
+      awaitPooledBodyWritable stream
+      writePooledData stream (Data.List.replicate 16 1) MoreData
+      writePooledData stream [2,3] MoreData
+      finishPooledBody stream BeforeTrailers
+      sendPooledTrailers stream [header "x-end" "yes"]
+      bytes <- sharedResponse stream []
+      ensure (bytes == [4,5,6])
+
+||| Notify when the peer raises only its per-stream flow-control window.
+|||
+largeWindowSink : Once World () -> Once World Bits32 -> EventSink
+largeWindowSink ready closed ev t = case ev.metadata.kind of
+  SettingReceived =>
+    if ev.metadata.code == 4 && ev.metadata.auxiliary == 131072
+      then let () # t := putOnce1 ready () t in Right () # t
+      else Right () # t
+  StreamEnded => let () # t := putOnce1 closed ev.metadata.code t in Right () # t
+  _ => Right () # t
+
+||| Count DATA without consuming it until the connection window is exhausted.
+|||
+connectionWindowSink : Once World Int32 -> Ref World Nat -> Deferred World ()
+                    -> Once World () -> EventSink
+connectionWindowSink received count full ended ev t =
+  case (ev.metadata.kind, ev.metadata.frame) of
+    (FrameReceived, HeadersFrame) =>
+      let () # t := putOnce1 received ev.metadata.stream t in Right () # t
+    (DataChunk, _) =>
+      let nbytes # t := casupdate1 count (\n =>
+                let next = n + length ev.first in (next, next)) t
+       in if nbytes == 65535
+            then let () # t := putDeferred1 full () t in Right () # t
+            else Right () # t
+    (FrameReceived, DataFrame) =>
+      if ev.metadata.flags `mod` 2 == 1
+        then let () # t := putOnce1 ended () t in Right () # t
+        else Right () # t
+    _ => Right () # t
+
+||| Keep the stream window large while withholding connection credit.
+|||
+connectionWindowServer : Deferred World () -> Once World ()
+                      -> Transport Poll [NGHTTP2Error, HTTP2Error] -> TestAsync ()
+connectionWindowServer full allow transport = do
+  received <- lift1 once1
+  ended <- lift1 once1
+  count <- lift1 (ref1 (the Nat 0))
+  withDriver Server transport (connectionWindowSink received count full ended) $ \c => do
+    command c (SettingUpdate InitialWindowSize 131072)
+    flush c
+    sid <- MkStreamId <$> awaitOnce received
+    await full
+    awaitOnce allow
+    command c (Consume sid 65535)
+    awaitOnce ended
+    size <- lift1 (read1 count)
+    ensure (size == 65537)
+    command c (Consume sid 2)
+    command c (Respond sid [header ":status" "200"] NoBody)
+    flush c
+
+||| Fill the 65535-byte connection window, then await a credit update.
+||| The fifth write cannot stage while the fourth still retains one byte.
+|||
+connectionWindowClient : Deferred World () -> Once World ()
+                      -> Transport Poll [NGHTTP2Error, HTTP2Error] -> TestAsync ()
+connectionWindowClient full allow transport = do
+  ready <- lift1 once1
+  ended <- lift1 once1
+  started <- lift1 once1
+  committed <- lift1 once1
+  withDriver Client transport (largeWindowSink ready ended) $ \c => do
+    awaitOnce ready
+    sid <- command c (OpenRequest sharedHeaders StreamingBody)
+    let chunk = Data.List.replicate 16384 (the Bits8 1)
+    writeDataAsync c sid chunk MoreData
+    writeDataAsync c sid chunk MoreData
+    writeDataAsync c sid chunk MoreData
+    writeDataAsync c sid chunk MoreData
+    let fifth : TestAsync () = do
+          lift1 (putOnce1 started ())
+          writeDataAsync c sid [2] EndStream
+          lift1 (putOnce1 committed ())
+    bracket (start fifth)
+      (\f => do
+        awaitOnce started
+        await full
+        writable <- command c (BodyReady sid)
+        staged <- lift1 (completedOnce1 committed)
+        ensure (not writable && not staged)
+        lift1 (putOnce1 allow ())
+        recover !(join f))
+      stopTestChild
+    code <- awaitOnce ended
+    ensure (code == 0)
+
+||| Verify connection-level backpressure independently of stream-window credit.
+|||
+connectionWindowChecks : TestAsync ()
+connectionWindowChecks = do
+  full <- lift1 deferred1
+  allow <- lift1 once1
+  managedPairSized 4096 (connectionWindowClient full allow)
+                        (connectionWindowServer full allow)
+
+||| Reset a stream whose producer is blocked and serve a later request.
+|||
+resetWriteServer : Once World ()
+                -> Transport Poll [NGHTTP2Error, HTTP2Error] -> TestAsync ()
+resetWriteServer reset transport =
+  withManagedDriver Server transport defaultDispatchLimits discard $ \c,d => do
+    command c (SettingUpdate InitialWindowSize 8)
+    flush c
+    sid <- acceptManagedStream d
+    managedHeaders d sid
+    awaitOnce reset
+    command c (Reset sid Cancel)
+    flush c
+    code <- managedEnd d sid
+    ensure (code == 8)
+    next <- acceptManagedStream d
+    managedHeaders d next
+    command c (Respond next [header ":status" "200"] NoBody)
+    flush c
+    code <- managedEnd d next
+    ensure (code == 0)
+
+||| A pending writer must fail when its stream is reset, not wait forever.
+|||
+resetWriteClient : Once World ()
+                -> Transport Poll [NGHTTP2Error, HTTP2Error] -> TestAsync ()
+resetWriteClient reset transport = do
+  ready <- lift1 once1
+  entered <- lift1 once1
+  withManagedDriver Client transport defaultDispatchLimits (smallWindowSink ready) $ \c,d => do
+    awaitOnce ready
+    sid <- openManagedStream c d sharedHeaders StreamingBody
+    writeDataAsync c sid (Data.List.replicate 16 1) MoreData
+    let blocked : TestAsync () = do
+          lift1 (putOnce1 entered ())
+          writeDataAsync c sid [2] EndStream
+    bracket (start blocked)
+      (\f => do
+        awaitOnce entered
+        lift1 (putOnce1 reset ())
+        outcome <- join f
+        case outcome of
+          Error (Here InvalidState) => pure ()
+          _ => throw InvalidState)
+      stopTestChild
+    code <- managedEnd d sid
+    ensure (code == 8)
+    next <- openManagedStream c d sharedHeaders NoBody
+    bytes <- managedResponse d next []
+    ensure (null bytes)
+
+||| Verify stream-reset wakeups without terminating other future requests.
+|||
+resetWriteChecks : TestAsync ()
+resetWriteChecks = do
+  reset <- lift1 once1
+  managedPair (resetWriteClient reset) (resetWriteServer reset)
+
+||| Transport failure must not strand a pending writer during driver teardown.
+|||
+closedWriteChecks : TestAsync ()
+closedWriteChecks = do
+  failWrite <- lift1 once1
+  entered <- lift1 once1
+  let transport : Transport Poll [NGHTTP2Error, HTTP2Error] =
+        MkTransport (\_ => never) (\_,_,_ => awaitOnce failWrite)
+  result <- attempt (the (TestAsync ())
+    (withDriver Client transport discard $ \c => do
+      sid <- command c (OpenRequest sharedHeaders StreamingBody)
+      writeDataAsync c sid [1] MoreData
+      let blocked : TestAsync () = do
+            lift1 (putOnce1 entered ())
+            writeDataAsync c sid [2] EndStream
+      bracket (start blocked)
+        (\_ => do
+          awaitOnce entered
+          lift1 (putOnce1 failWrite 0)
+          never)
+        stopTestChild))
+  case result of
+    Left (There (Here (InvalidWriteCount 0 _))) => pure ()
+    _ => throw InvalidState
+
 ||| Run the asynchronous HTTP/2 tests through the POSIX event loop.
 |||
 main : IO ()
@@ -1378,7 +1762,13 @@ main = simpleApp $ do
     sharedScale 1
     sharedDynamic
     sharedGoAway
-    sharedUnhealthy))
+    sharedUnhealthy
+    writeQueueChecks
+    backpressureRoundTrip
+    pooledWriteChecks
+    connectionWindowChecks
+    resetWriteChecks
+    closedWriteChecks))
   case result of
     Right () => liftIO (putStrLn "PASS: nghttp2 asynchronous driver tests")
     Left (Here e) => liftIO (putStrLn ("FAIL: " ++ show e) >> exitFailure)

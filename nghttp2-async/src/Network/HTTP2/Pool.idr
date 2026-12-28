@@ -406,20 +406,20 @@ withPooledStreamEvent : Has HTTP2Error es => PooledStream e es
                      -> (Maybe OwnedEvent -> Async e es a) -> Async e es a
 withPooledStreamEvent (MkPooledStream _ d sid) = withStreamEvent d sid
 
-||| Write one bounded DATA fragment on this stream.
+||| Write one bounded DATA fragment, asynchronously awaiting capacity.
 |||
 export
 writePooledData : Has HTTP2Error es => Has NGHTTP2Error es
                => PooledStream e es -> List Bits8 -> DataEnd -> Async e es ()
 writePooledData (MkPooledStream c _ sid) bytes end =
-  command c (WriteData sid bytes end)
+  writeDataAsync c sid bytes end
 
-||| Finish the request body without an additional DATA payload.
+||| Finish the request body after previously accepted DATA can advance.
 |||
 export
 finishPooledBody : Has HTTP2Error es => Has NGHTTP2Error es
                 => PooledStream e es -> DataEnd -> Async e es ()
-finishPooledBody (MkPooledStream c _ sid) end = command c (FinishBody sid end)
+finishPooledBody (MkPooledStream c _ sid) end = finishBodyAsync c sid end
 
 ||| Check whether the outbound body buffer can accept another fragment.
 |||
@@ -435,12 +435,27 @@ pooledTrailersReady : Has HTTP2Error es => Has NGHTTP2Error es
                    => PooledStream e es -> Async e es Bool
 pooledTrailersReady (MkPooledStream c _ sid) = command c (TrailersReady sid)
 
-||| Submit trailers on this stream only.
+||| Submit trailers on this stream after EOF-before-trailers is emitted.
 |||
 export
 sendPooledTrailers : Has HTTP2Error es => Has NGHTTP2Error es
                   => PooledStream e es -> List Header -> Async e es ()
-sendPooledTrailers (MkPooledStream c _ sid) hs = command c (Trailers sid hs)
+sendPooledTrailers (MkPooledStream c _ sid) hs = submitTrailersAsync c sid hs
+
+||| Wait for outbound DATA capacity without application-level polling.
+||| This observation does not reserve a subsequent write.
+|||
+export
+awaitPooledBodyWritable : Has HTTP2Error es => Has NGHTTP2Error es
+                       => PooledStream e es -> Async e es ()
+awaitPooledBodyWritable (MkPooledStream c _ sid) = awaitBodyWritable c sid
+
+||| Wait for the native provider to permit request trailers.
+|||
+export
+awaitPooledTrailersWritable : Has HTTP2Error es => Has NGHTTP2Error es
+                           => PooledStream e es -> Async e es ()
+awaitPooledTrailersWritable (MkPooledStream c _ sid) = awaitTrailersWritable c sid
 
 ||| A physical checkout held independently of every individual RPC.
 ||| Lease counts include reservations and streams undergoing cleanup.

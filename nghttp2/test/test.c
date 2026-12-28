@@ -151,6 +151,8 @@ static void session_checks(void)
     exchange(c, s, &co, &so);
     check(so.requests == 2 && so.saw_sensitive == 2, "both requests received");
     check(idris_h2_reset(c, canceled, NGHTTP2_CANCEL) == 0, "reset stream");
+    check(idris_h2_body_state(c, canceled) == IDRIS_H2_STATE,
+          "reset immediately prohibits producer admission");
     exchange(c, s, &co, &so);
     check(co.resets == 1 && so.resets == 1, "isolated reset");
     check(idris_h2_last_stream(s) == live, "peer stream ID");
@@ -167,8 +169,12 @@ static void session_checks(void)
     while (left) {
         size_t n = left > sizeof(client_data) ? sizeof(client_data) : left;
         check(idris_h2_body_ready(c, live) == 1, "client writable");
+        check(idris_h2_body_state(c, live) == IDRIS_H2_BODY_WRITABLE,
+              "writable provider state");
         check(idris_h2_body_ready(s, live) == 1, "server writable");
         check(idris_h2_write_data(c, live, client_data, n, 0) == 0, "stage client");
+        check(idris_h2_body_state(c, live) == IDRIS_H2_BODY_BUFFERED,
+              "buffered provider state");
         check(idris_h2_write_data(s, live, server_data, n, 0) == 0, "stage server");
         check(idris_h2_write_data(c, live, client_data, n, 0) == IDRIS_H2_BUSY,
               "bounded producer buffer");
@@ -177,12 +183,22 @@ static void session_checks(void)
     }
     check(co.data == 150000 && so.data == 150000, "full duplex DATA");
     check(idris_h2_write_data(c, live, NULL, 0, 1) == 0, "client EOF");
+    check(idris_h2_body_state(c, live) == IDRIS_H2_BODY_ENDING,
+          "ending provider state");
     check(idris_h2_write_data(s, live, NULL, 0, 2) == 0, "server EOF for trailers");
     check(idris_h2_trailers_ready(s, live) == 0, "premature trailers rejected");
+    check(idris_h2_body_state(s, live) == IDRIS_H2_BODY_AWAITING_TRAILERS,
+          "awaiting trailer provider state");
     exchange(c, s, &co, &so);
     check(idris_h2_trailers_ready(s, live) == 1, "trailers ready");
+    check(idris_h2_body_state(s, live) == IDRIS_H2_BODY_TRAILERS_READY,
+          "trailer writable provider state");
+    check(idris_h2_body_state(c, live) == IDRIS_H2_BODY_ENDED,
+          "ended provider state");
     check(idris_h2_header_add(s, "grpc-status", "0", 0) == 0, "status trailer");
     check(idris_h2_trailers(s, live) == 0, "submit trailers");
+    check(idris_h2_body_state(s, live) == IDRIS_H2_BODY_ENDED,
+          "trailer submission closes provider admission");
     exchange(c, s, &co, &so);
     check(co.trailers == 1 && co.closed == 2 && so.closed == 2,
           "both streams terminated");
