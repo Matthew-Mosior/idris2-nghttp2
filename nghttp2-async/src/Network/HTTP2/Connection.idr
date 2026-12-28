@@ -6,11 +6,14 @@ import Data.Linear.ELift1
 import Data.Linear.Ref1
 import IO.Async
 import IO.Async.BQueue
+import IO.Async.Loop.TimerH
 import Network.HTTP2.Command
 import Network.HTTP2.Error
 import Network.HTTP2.Event
+import public Network.HTTP2.Health
 import Network.HTTP2.Internal.Buffer
 import Network.HTTP2.Internal.Lifecycle
+import Network.HTTP2.Internal.Ping
 import public Network.HTTP2.Lifecycle
 import Network.HTTP2.Transport
 import System.NGHTTP2.Session
@@ -42,13 +45,14 @@ data Message : Role -> Type where
 export
 data Connection : Role -> Type -> List Type -> Type where
   MkConnection : Lifecycle
+              -> PingTracker
               -> (Message role -> Async e es ())
               -> Connection role e es
 
 ||| Check the shared connection liveness gate.
 |||
 ensureOpen : Has HTTP2Error es => Connection role e es -> Async e es ()
-ensureOpen (MkConnection life _) = do
+ensureOpen (MkConnection life _ _) = do
   ok <- lift1 (lifecycleOpen life)
   if ok then pure () else throw DriverClosed
 
@@ -56,7 +60,7 @@ ensureOpen (MkConnection life _) = do
 |||
 export
 connectionStatus : Connection role e es -> Async e es ConnectionStatus
-connectionStatus (MkConnection life _) = lift1 (lifecycleStatus life)
+connectionStatus (MkConnection life _ _) = lift1 (lifecycleStatus life)
 
 ||| Propagate either the admission decision or the native result.
 |||
@@ -66,6 +70,12 @@ resolveCommand (AdmissionFailure err) = throw err
 resolveCommand (NativeResult (Left err)) = throw err
 resolveCommand (NativeResult (Right val)) = pure val
 
+||| Protect the correlated probe namespace from raw application PINGs.
+|||
+reservedCommand : Command role a -> Bool
+reservedCommand (Ping payload) = reservedPayload payload
+reservedCommand _ = False
+
 ||| Submit one bounded command and wait for its typed result.
 ||| Cancellation of the waiter does not retract a command already queued.
 ||| A successful result means native acceptance, never peer delivery.
@@ -74,8 +84,9 @@ resolveCommand (NativeResult (Right val)) = pure val
 export
 command : Has HTTP2Error es => Has NGHTTP2Error es
        => Connection role e es -> Command role a -> Async e es a
-command c@(MkConnection _ post) cmd = do
+command c@(MkConnection _ _ post) cmd = do
   ensureOpen c
+  if reservedCommand cmd then throw ReservedPingPayload else pure ()
   if admissible cmd then pure () else throw ResourceLimit
   reply <- lift1 once1
   post (Invoke cmd reply)
@@ -88,7 +99,7 @@ command c@(MkConnection _ post) cmd = do
 |||
 export
 flush : Has HTTP2Error es => Connection role e es -> Async e es ()
-flush c@(MkConnection _ post) = do
+flush c@(MkConnection _ _ post) = do
   ensureOpen c
   reply <- lift1 once1
   post (Flush reply)
@@ -104,7 +115,7 @@ flush c@(MkConnection _ post) = do
 export
 beginDrain : Has HTTP2Error es => Has NGHTTP2Error es
           => Connection role e es -> Async e es GoAwayInfo
-beginDrain c@(MkConnection _ post) = do
+beginDrain c@(MkConnection _ _ post) = do
   ensureOpen c
   reply <- lift1 once1
   post (StartDrain reply)
@@ -116,7 +127,7 @@ beginDrain c@(MkConnection _ post) = do
 |||
 export
 awaitPeerGoAway : Has HTTP2Error es => Connection role e es -> Async e es GoAwayInfo
-awaitPeerGoAway c@(MkConnection life _) = do
+awaitPeerGoAway c@(MkConnection life _ _) = do
   (status, changed) <- lift1 (watchLifecycle life)
   case status.peerGoAway of
     Just info => pure info
@@ -132,7 +143,7 @@ awaitPeerGoAway c@(MkConnection life _) = do
 |||
 export
 awaitDrained : Has HTTP2Error es => Connection role e es -> Async e es ()
-awaitDrained c@(MkConnection life _) = do
+awaitDrained c@(MkConnection life _ _) = do
   (status, changed) <- lift1 (watchLifecycle life)
   case status.phase of
     ConnectionClosed => throw DriverClosed
@@ -148,7 +159,7 @@ awaitDrained c@(MkConnection life _) = do
 |||
 export
 awaitPeerEOF : Has HTTP2Error es => Connection role e es -> Async e es ()
-awaitPeerEOF c@(MkConnection life _) = do
+awaitPeerEOF c@(MkConnection life _ _) = do
   (status, changed) <- lift1 (watchLifecycle life)
   if status.receivedEOF
     then pure ()
@@ -173,9 +184,10 @@ drainConnection c = do
 ||| Gate event delivery and publish lifecycle observations on the native owner.
 ||| Refused peer streams are never exposed to the application sink.
 |||
-trackedSink : Lifecycle -> ActionSink -> ActionSink
-trackedSink life sink ev t =
-  let () # t := observeGoAway life ev t
+trackedSink : Lifecycle -> PingTracker -> ActionSink -> ActionSink
+trackedSink life tracker sink ev t =
+  let () # t := observePing tracker ev t
+      () # t := observeGoAway life ev t
       decision # t := admitEvent life ev t
    in case decision of
         Suppress actions =>
@@ -470,6 +482,74 @@ withDriverChild child use =
     _ <- join f
     pure ())
 
+||| Inspect health observations without sending a new PING.
+|||
+export
+connectionPingStatus : Connection role e es -> Async e es PingSnapshot
+connectionPingStatus (MkConnection _ tracker _) = lift1 (pingSnapshot tracker)
+
+||| Wait for the command acknowledgement and then its matching peer ACK.
+||| The reserved payload bypasses public raw PING admission only here.
+|||
+sendProbe : Has HTTP2Error es => Has NGHTTP2Error es
+         => (Message role -> Async e es ()) -> Ticket
+         -> Async e es (Clock Duration)
+sendProbe post ticket = do
+  started <- liftIO (clockTime Monotonic)
+  reply <- lift1 once1
+  post (Invoke (Ping (ticketPayload ticket)) reply)
+  resolveCommand !(awaitOnce reply)
+  awaitOnce (ticketAck ticket)
+  observed <- liftIO (clockTime Monotonic)
+  pure (timeDifference observed started)
+
+||| Race a probe against a deadline with structured child ownership.
+||| The deadline includes command queueing, native submission and peer ACK.
+||| No flush is needed, so an unrelated application flush is never replaced.
+|||
+timedProbe : TimerH e => Has HTTP2Error es => Has NGHTTP2Error es
+          => (Message role -> Async e es ()) -> Ticket -> Clock Duration
+          -> Async e es (Maybe (Clock Duration))
+timedProbe post ticket timeout = do
+  done <- bqueueOf (Either (Outcome es (Clock Duration)) (Outcome es ())) 2
+  let sender : Async e es (Clock Duration) =
+        guaranteeCase (sendProbe post ticket) (enqueue done . Left)
+  let timer : Async e es () =
+        guaranteeCase (sleep timeout) (enqueue done . Right)
+  withDriverChild sender $ withDriverChild timer $ do
+    result <- dequeue done
+    case result of
+      Left (Succeeded elapsed) => pure (Just elapsed)
+      Right (Succeeded ()) => pure Nothing
+      Left (Error err) => fail err
+      Right (Error err) => fail err
+      _ => throw DriverClosed
+
+||| Submit a correlated health probe and await its exact PING ACK.
+||| Use a positive timeout. Cancellation releases the outstanding slot.
+||| The returned duration includes local scheduling and transport delay.
+||| The caller decides whether a failed manual probe should retire the driver.
+|||
+export
+probePing : TimerH e => Has HTTP2Error es => Has NGHTTP2Error es
+         => Connection role e es -> Clock Duration -> Async e es (Clock Duration)
+probePing c@(MkConnection _ tracker post) timeout = do
+  if toNano timeout <= 0 then throw InvalidKeepaliveConfig else pure ()
+  ensureOpen c
+  status <- connectionStatus c
+  if permitsNewStreams status then pure () else throw ConnectionDraining
+  result <- bracketFull
+    (\_ => eliftEither (reservePing tracker))
+    (\ticket => timedProbe post ticket timeout)
+    (\ticket, outcome => lift1 (finishPing tracker ticket
+      (case outcome of
+        Succeeded (Just elapsed) => ProbeSucceeded elapsed
+        Succeeded Nothing => ProbeExpired
+        _ => ProbeInterrupted)))
+  case result of
+    Just elapsed => pure elapsed
+    Nothing => throw PingTimeout
+
 ||| Start one reader, one writer, and one native session owner.
 ||| The first worker error terminates the complete structured scope.
 ||| Its completion queue has room for all four child finalizers.
@@ -487,9 +567,10 @@ supervise s transport input output cmdBuf scratch sink use = do
   bracket
     (lift1 newLifecycle)
     (\life => do
+      tracker <- lift1 newPingTracker
       let channels : Channels role e es =
             MkChannels life (dequeue inbox) (enqueue released ()) (enqueue outbound)
-      let c : Connection role e es = MkConnection life (enqueue inbox)
+      let c : Connection role e es = MkConnection life tracker (enqueue inbox)
       let reader : Async e es () = guaranteeCase
             (readLoop transport input (enqueue inbox) (dequeue released))
             (enqueue done . Right)
@@ -497,7 +578,7 @@ supervise s transport input output cmdBuf scratch sink use = do
             (writeLoop transport output (dequeue outbound) (enqueue inbox))
             (enqueue done . Right)
       let owner : Async e es () = guaranteeCase
-            (ownerLoop s input output cmdBuf scratch (trackedSink life sink) channels
+            (ownerLoop s input output cmdBuf scratch (trackedSink life tracker sink) channels
                        (MkOwnerState False Nothing))
             (enqueue done . Right)
       let application : Async e es a = guaranteeCase

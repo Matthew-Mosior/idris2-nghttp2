@@ -10,7 +10,9 @@ import IO.Async.Loop.Posix
 import Network.HTTP2
 import Network.HTTP2.Internal.Buffer
 import Network.HTTP2.Internal.Lifecycle
+import Network.HTTP2.Internal.Ping
 import System
+import System.Clock
 
 %default covering
 
@@ -976,6 +978,107 @@ poolStartupFailure = do
   totalClosed <- lift1 (read1 closed)
   ensure (totalOpened == 1 && totalClosed == 1)
 
+||| Construct an owned incoming PING frame for exact ACK correlation tests.
+|||
+pingEvent : Bits32 -> List Bits8 -> OwnedEvent
+pingEvent flags bytes =
+  MkOwnedEvent (MkEvent FrameReceived 0 PingFrame flags 0 0
+    (cast (length bytes)) 0) bytes []
+
+||| Reject non-ACKs, stale ACKs, and concurrent probes without losing capacity.
+|||
+pingTrackerChecks : TestAsync ()
+pingTrackerChecks = do
+  tracker <- lift1 newPingTracker
+  first <- eliftEither (reservePing tracker)
+  busy <- lift1 (reservePing tracker)
+  case busy of
+    Left PingInProgress => pure ()
+    _ => throw InvalidState
+  lift1 (observePing tracker (pingEvent 0 (ticketBytes first)))
+  seen <- lift1 (completedOnce1 (ticketAck first))
+  ensure (not seen)
+  lift1 (finishPing tracker first ProbeExpired)
+  next <- eliftEither (reservePing tracker)
+  ensure (ticketBytes first /= ticketBytes next)
+  lift1 (observePing tracker (pingEvent 1 (ticketBytes first)))
+  lift1 (observePing tracker (pingEvent 1 [255,0,0,0,0,0,0,9]))
+  seen <- lift1 (completedOnce1 (ticketAck next))
+  ensure (not seen)
+  lift1 (observePing tracker (pingEvent 1 (ticketBytes next)))
+  awaitOnce (ticketAck next)
+  lift1 (finishPing tracker next (ProbeSucceeded (fromNano 1)))
+  lift1 (finishPing tracker first ProbeInterrupted)
+  snapshot <- lift1 (pingSnapshot tracker)
+  ensure (snapshot.probesStarted == 2 &&
+          snapshot.probesAcknowledged == 1 && snapshot.probesExpired == 1)
+  case snapshot.lastProbe of
+    ProbeSucceeded elapsed => ensure (toNano elapsed == 1)
+    _ => throw InvalidState
+
+||| Verify native PING ACK round trips through short fragmented transport writes.
+|||
+pingRoundTrip : TestAsync ()
+pingRoundTrip = do
+  finished <- lift1 once1
+  let client : Transport Poll [NGHTTP2Error, HTTP2Error] -> TestAsync ()
+      client transport = withDriver Client transport discard $ \c => do
+        _ <- probePing c (fromNano 2000000000)
+        _ <- probePing c (fromNano 2000000000)
+        snapshot <- connectionPingStatus c
+        ensure (snapshot.probesStarted == 2 &&
+                snapshot.probesAcknowledged == 2 && snapshot.probesExpired == 0)
+        lift1 (putOnce1 finished ())
+  let server : Transport Poll [NGHTTP2Error, HTTP2Error] -> TestAsync ()
+      server transport = withDriver Server transport discard $ \_ =>
+        awaitOnce finished
+  managedPair client server
+
+||| Detect an unresponsive transport without waiting indefinitely for a peer ACK.
+|||
+pingTimeoutCheck : TestAsync ()
+pingTimeoutCheck = do
+  let transport : Transport Poll [NGHTTP2Error, HTTP2Error] =
+        MkTransport (\_ => never) (\_,_,n => pure n)
+  withDriver Client transport discard $ \c => do
+    result <- attempt (probePing c (fromNano 20000000))
+    case result of
+      Left (There (Here PingTimeout)) => pure ()
+      _ => throw InvalidState
+    snapshot <- connectionPingStatus c
+    ensure (snapshot.probesStarted == 1 && snapshot.probesExpired == 1)
+    case snapshot.lastProbe of
+      ProbeExpired => pure ()
+      _ => throw InvalidState
+
+||| Retire an unresponsive idle pooled driver and replace it before use.
+|||
+idleKeepaliveReplacement : TestAsync ()
+idleKeepaliveReplacement = do
+  closedBad <- lift1 once1
+  calls <- lift1 (ref1 (the Nat 0))
+  opened <- lift1 (ref1 (the Nat 0))
+  closed <- lift1 (ref1 (the Nat 0))
+  let factory : TransportFactory Poll [NGHTTP2Error, HTTP2Error] =
+        \use => do
+          n <- lift1 (casupdate1 calls (\x => (S x, x)))
+          case n of
+            Z => do
+              let bad : Transport Poll [NGHTTP2Error, HTTP2Error] =
+                    MkTransport (\_ => never) (\_,_,size => pure size)
+              guaranteeCase (use bad) (\_ => lift1 (putOnce1 closedBad ()))
+            S _ => poolFactory opened closed use
+  let policy = MkKeepaliveConfig (fromNano 1000000000) (fromNano 50000000) True
+  withKeepalivePool 1 policy factory defaultDispatchLimits discard $ \pool => do
+    withPooledConnection pool (\_,_ => pure ())
+    awaitOnce closedBad
+    sid <- withPooledConnection pool poolRequest
+    ensure (sid.streamId == 1)
+  count <- lift1 (read1 calls)
+  openedCount <- lift1 (read1 opened)
+  closedCount <- lift1 (read1 closed)
+  ensure (count == 2 && openedCount == 1 && closedCount == 1)
+
 ||| Run the asynchronous HTTP/2 tests through the POSIX event loop.
 |||
 main : IO ()
@@ -998,7 +1101,11 @@ main = simpleApp $ do
     gracefulEOF
     unexpectedEOF
     poolRoundTrip
-    poolStartupFailure))
+    poolStartupFailure
+    pingTrackerChecks
+    pingRoundTrip
+    pingTimeoutCheck
+    idleKeepaliveReplacement))
   case result of
     Right () => liftIO (putStrLn "PASS: nghttp2 asynchronous driver tests")
     Left (Here e) => liftIO (putStrLn ("FAIL: " ++ show e) >> exitFailure)

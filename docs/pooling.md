@@ -94,8 +94,10 @@ Shutdown seals the pool, wakes waiting borrowers, cancels and joins all idle
 drivers, waits for active checkout cleanup and clears cached permits. It does
 not wait for a remote GOAWAY acknowledgement or impose a deadline. Applications
 should apply deadlines to connection establishment, checkout and request work.
-Idle transports are retained until reuse or shutdown. Idle TTL and background
-health probes for physical connections are not part of this implementation.
+Idle transports are retained until reuse, detected failure or shutdown.
+Expiration based on physical connection idle time is not yet implemented.
+Use [keepalive and health monitoring](keepalive.md) to opt into periodic PING
+probes on pooled workers, including while idle when explicitly enabled.
 
 The scope and callback APIs are intentionally not escape-safe at the type
 level. Do not retain a connection or dispatcher past its checkout, even if

@@ -6,10 +6,12 @@ import Data.Nat
 import Data.Pool
 import IO.Async
 import IO.Async.BQueue
+import IO.Async.Loop.TimerH
 import Network.HTTP2.Connection
 import Network.HTTP2.Dispatch
 import Network.HTTP2.Error
 import Network.HTTP2.Event
+import Network.HTTP2.Keepalive
 import Network.HTTP2.Transport
 import System.NGHTTP2.Error
 import System.NGHTTP2.Session
@@ -25,6 +27,13 @@ public export
 0 TransportFactory : Type -> List Type -> Type
 TransportFactory e es =
   (Transport e es -> Async e es ()) -> Async e es ()
+
+||| Keep the transport factory and lifetime-scoped worker monitor together.
+|||
+record WorkerFactory (e : Type) (es : List Type) where
+  constructor MkWorkerFactory
+  transportFactory : TransportFactory e es
+  monitorWorker : Connection Client e es -> Async e es () -> Async e es ()
 
 ||| The result of starting a worker, including a failure before publication.
 |||
@@ -55,7 +64,7 @@ export
 data ConnectionPool : Type -> List Type -> Type where
   MkConnectionPool : Pool1 World 1 ()
                   -> Ref World (Cache e es)
-                  -> TransportFactory e es
+                  -> WorkerFactory e es
                   -> DispatchLimits
                   -> EventSink
                   -> ConnectionPool e es
@@ -85,7 +94,7 @@ permitConfig extra = MkPoolConfig (pure ()) (\_ => pure ())
 ||| Allocate the resource-pool and its asynchronous cache.
 |||
 newConnectionPool : Has HTTP2Error es => (extra : Nat)
-                 -> TransportFactory e es -> DispatchLimits -> EventSink
+                 -> WorkerFactory e es -> DispatchLimits -> EventSink
                  -> Async e es (ConnectionPool e es)
 newConnectionPool extra factory limits sink = do
   result <- lift1 (newPool 1 (permitConfig extra))
@@ -157,18 +166,28 @@ stopWorker w = do
 ||| The first publication wins, including when the connector fails early.
 |||
 startWorker : Has HTTP2Error es => Has NGHTTP2Error es
-           => TransportFactory e es -> DispatchLimits -> EventSink
+           => WorkerFactory e es -> DispatchLimits -> EventSink
            -> Async e es (Worker e es)
 startWorker factory limits sink = do
   ready <- lift1 once1
   stop <- lift1 (onceOf1 ())
-  let run : Async e es () = factory $ \transport =>
-        withManagedDriver Client transport limits sink $ \c,d => do
-          lift1 (putOnce1 ready (Connected c d))
-          awaitOnce stop
+  let run : Async e es () = factory.transportFactory $ \transport =>
+        withManagedDriver Client transport limits sink $ \c,d =>
+          factory.monitorWorker c $ do
+            lift1 (putOnce1 ready (Connected c d))
+            awaitOnce stop
   fiber <- start (guaranteeCase run (\outcome =>
     lift1 (putOnce1 ready (StartupEnded outcome))))
   pure (MkWorker fiber ready)
+
+||| A timed-out probe prohibits reuse even before driver shutdown completes.
+|||
+probeUsable : Connection Client e es -> Async e es Bool
+probeUsable c = do
+  snapshot <- connectionPingStatus c
+  case snapshot.lastProbe of
+    ProbeExpired => pure False
+    _ => pure True
 
 ||| Inspect a cached worker before giving it to another borrower.
 ||| GOAWAY, EOF, native failure and unreleased streams prohibit reuse.
@@ -180,7 +199,8 @@ reusable w = do
     Just (Connected c d) => do
       status <- connectionStatus c
       idle <- managedDispatcherIdle d
-      pure (permitsNewStreams status && status.activeStreams == 0 && idle)
+      healthy <- probeUsable c
+      pure (permitsNewStreams status && status.activeStreams == 0 && idle && healthy)
     _ => pure False
 
 ||| Remove one idle worker without exposing it to another checkout.
@@ -260,6 +280,8 @@ runCheckout w use = do
     Connected c d => superviseBorrower w $ do
       status <- connectionStatus c
       if permitsNewStreams status then pure () else throw ConnectionDraining
+      healthy <- probeUsable c
+      if healthy then pure () else throw PingTimeout
       result <- use c d
       after <- connectionStatus c
       idle <- managedDispatcherIdle d
@@ -268,7 +290,8 @@ runCheckout w use = do
         else do
           flush c
           status <- connectionStatus c
-          pure (result, permitsNewStreams status)
+          healthy <- probeUsable c
+          pure (result, permitsNewStreams status && healthy)
 
 ||| Check out one reusable client connection.
 ||| On failure or cancellation, retire the worker before returning its permit.
@@ -334,4 +357,22 @@ withConnectionPool : Has HTTP2Error es => (maxConnections : Nat)
                   -> (ConnectionPool e es -> Async e es a) -> Async e es a
 withConnectionPool Z _ _ _ _ = throw (ConnectionPoolFailure "zero capacity")
 withConnectionPool (S extra) factory limits sink use =
-  bracket (newConnectionPool extra factory limits sink) use closeConnectionPool
+  bracket (newConnectionPool extra (MkWorkerFactory factory (\_, act => act))
+                             limits sink) use closeConnectionPool
+
+||| Scope a pool with per-connection keepalive supervision.
+||| Probes persist between checkouts when idle probing is enabled.
+||| A timed-out worker is retired before another request can reuse it.
+|||
+export
+withKeepalivePool : TimerH e => Has HTTP2Error es => Has NGHTTP2Error es
+                 => (maxConnections : Nat) -> KeepaliveConfig
+                 -> TransportFactory e es -> DispatchLimits -> EventSink
+                 -> (ConnectionPool e es -> Async e es a) -> Async e es a
+withKeepalivePool Z _ _ _ _ _ = throw (ConnectionPoolFailure "zero capacity")
+withKeepalivePool (S extra) cfg factory limits sink use =
+  if not (validKeepaliveConfig cfg) then throw InvalidKeepaliveConfig
+  else bracket
+    (newConnectionPool extra (MkWorkerFactory factory (withKeepalive cfg))
+                       limits sink)
+    use closeConnectionPool

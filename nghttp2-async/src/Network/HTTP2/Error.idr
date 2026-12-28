@@ -29,6 +29,11 @@ data HTTP2Error
   | ConnectionPoolClosed
   | ConnectionPoolFailure String
   | PooledConnectionBusy
+  | PingInProgress
+  | PingSequenceExhausted
+  | ReservedPingPayload
+  | PingTimeout
+  | InvalidKeepaliveConfig
 
 ||| Render driver errors without exposing payload contents.
 |||
@@ -58,3 +63,8 @@ Show HTTP2Error where
   show ConnectionPoolClosed = "HTTP/2 connection pool is closed"
   show (ConnectionPoolFailure stage) = "HTTP/2 pool failure: " ++ stage
   show PooledConnectionBusy = "HTTP/2 pooled connection retains streams"
+  show PingInProgress = "HTTP/2 health probe already pending"
+  show PingSequenceExhausted = "HTTP/2 health probe sequence exhausted"
+  show ReservedPingPayload = "HTTP/2 PING payload reserved for health probes"
+  show PingTimeout = "HTTP/2 PING acknowledgement timed out"
+  show InvalidKeepaliveConfig = "HTTP/2 keepalive requires positive durations"
