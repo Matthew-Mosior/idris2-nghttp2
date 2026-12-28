@@ -10,10 +10,18 @@ import Network.HTTP2.Command
 import Network.HTTP2.Error
 import Network.HTTP2.Event
 import Network.HTTP2.Internal.Buffer
+import Network.HTTP2.Internal.Lifecycle
+import public Network.HTTP2.Lifecycle
 import Network.HTTP2.Transport
 import System.NGHTTP2.Session
 
 %default covering
+
+||| A command can be rejected by the connection gate or the native session.
+|||
+data CommandResult a
+  = AdmissionFailure HTTP2Error
+  | NativeResult (Either NGHTTP2Error a)
 
 ||| The session owner's inbox.
 ||| Input transfers temporary access to the reader's fixed buffer.
@@ -22,8 +30,10 @@ import System.NGHTTP2.Session
 data Message : Role -> Type where
   Input : Bits64 -> Message role
   Written : Message role
-  Invoke : Command role a -> Once World (Either NGHTTP2Error a)
+  EndOfInput : Message role
+  Invoke : Command role a -> Once World (CommandResult a)
         -> Message role
+  StartDrain : Once World (CommandResult GoAwayInfo) -> Message role
   Flush : Once World (Either HTTP2Error ()) -> Message role
 
 ||| An opaque, scoped command endpoint.
@@ -31,16 +41,30 @@ data Message : Role -> Type where
 |||
 export
 data Connection : Role -> Type -> List Type -> Type where
-  MkConnection : Ref World Bool
+  MkConnection : Lifecycle
               -> (Message role -> Async e es ())
               -> Connection role e es
 
 ||| Check the shared connection liveness gate.
 |||
 ensureOpen : Has HTTP2Error es => Connection role e es -> Async e es ()
-ensureOpen (MkConnection live _) = do
-  ok <- lift1 (read1 live)
+ensureOpen (MkConnection life _) = do
+  ok <- lift1 (lifecycleOpen life)
   if ok then pure () else throw DriverClosed
+
+||| Inspect the current connection state, including after scope exit.
+|||
+export
+connectionStatus : Connection role e es -> Async e es ConnectionStatus
+connectionStatus (MkConnection life _) = lift1 (lifecycleStatus life)
+
+||| Propagate either the admission decision or the native result.
+|||
+resolveCommand : Has HTTP2Error es => Has NGHTTP2Error es
+              => CommandResult a -> Async e es a
+resolveCommand (AdmissionFailure err) = throw err
+resolveCommand (NativeResult (Left err)) = throw err
+resolveCommand (NativeResult (Right val)) = pure val
 
 ||| Submit one bounded command and wait for its typed result.
 ||| Cancellation of the waiter does not retract a command already queued.
@@ -56,9 +80,7 @@ command c@(MkConnection _ post) cmd = do
   reply <- lift1 once1
   post (Invoke cmd reply)
   result <- awaitOnce reply
-  case result of
-    Left err => throw err
-    Right val => pure val
+  resolveCommand result
 
 ||| Wait until currently serializable output has been accepted by transport.
 ||| Flow-control-blocked or deferred DATA may still remain in nghttp2.
@@ -74,6 +96,97 @@ flush c@(MkConnection _ post) = do
   case result of
     Left err => throw err
     Right () => pure ()
+
+||| Begin graceful shutdown on the native owner.
+||| The cutoff covers the last processed and any already admitted peer streams.
+||| Repeated calls retain the existing local cutoff and do not queue another frame.
+|||
+export
+beginDrain : Has HTTP2Error es => Has NGHTTP2Error es
+          => Connection role e es -> Async e es GoAwayInfo
+beginDrain c@(MkConnection _ post) = do
+  ensureOpen c
+  reply <- lift1 once1
+  post (StartDrain reply)
+  result <- awaitOnce reply
+  resolveCommand result
+
+||| Wait for the peer's first observed GOAWAY.
+||| Later calls can observe a lowered cutoff through connectionStatus.
+|||
+export
+awaitPeerGoAway : Has HTTP2Error es => Connection role e es -> Async e es GoAwayInfo
+awaitPeerGoAway c@(MkConnection life _) = do
+  (status, changed) <- lift1 (watchLifecycle life)
+  case status.peerGoAway of
+    Just info => pure info
+    Nothing => case status.phase of
+      ConnectionClosed => throw DriverClosed
+      _ => do
+        await changed
+        awaitPeerGoAway c
+
+||| Wait for all tracked native streams to close after either GOAWAY.
+||| This does not settle application queues or flush serialized output.
+||| Apply a caller-controlled deadline for long-lived streams.
+|||
+export
+awaitDrained : Has HTTP2Error es => Connection role e es -> Async e es ()
+awaitDrained c@(MkConnection life _) = do
+  (status, changed) <- lift1 (watchLifecycle life)
+  case status.phase of
+    ConnectionClosed => throw DriverClosed
+    AcceptingStreams => throw ConnectionNotDraining
+    DrainingStreams =>
+      if status.activeStreams == 0 then pure ()
+      else do
+        await changed
+        awaitDrained c
+
+||| Wait for an orderly end of the transport read side after native draining.
+||| EOF before shutdown or with native streams outstanding is a driver error.
+|||
+export
+awaitPeerEOF : Has HTTP2Error es => Connection role e es -> Async e es ()
+awaitPeerEOF c@(MkConnection life _) = do
+  (status, changed) <- lift1 (watchLifecycle life)
+  if status.receivedEOF
+    then pure ()
+    else case status.phase of
+      ConnectionClosed => throw DriverClosed
+      _ => do
+        await changed
+        awaitPeerEOF c
+
+||| Begin local draining, await native closure and flush remaining output.
+||| Invoke from the connection supervisor, not from an active stream handler.
+||| Transport ownership stays with the caller.
+|||
+export
+drainConnection : Has HTTP2Error es => Has NGHTTP2Error es
+               => Connection role e es -> Async e es ()
+drainConnection c = do
+  _ <- beginDrain c
+  awaitDrained c
+  flush c
+
+||| Gate event delivery and publish lifecycle observations on the native owner.
+||| Refused peer streams are never exposed to the application sink.
+|||
+trackedSink : Lifecycle -> ActionSink -> ActionSink
+trackedSink life sink ev t =
+  let () # t := observeGoAway life ev t
+      decision # t := admitEvent life ev t
+   in case decision of
+        Suppress actions =>
+          let () # t := observeClosure life ev t
+           in Right actions # t
+        Deliver =>
+          case sink ev t of
+            Left err # t => Left err # t
+            Right actions # t =>
+              let () # t := observeClosure life ev t
+               in Right actions # t
 
 ||| Copy a single native event slice before releasing the queue head.
 |||
@@ -157,7 +270,9 @@ readLoop : Has HTTP2Error es => Transport e es -> WireBuffer
 readLoop transport buf post released = do
   n <- transport.readSome buf
   if n == 0
-    then throw PeerEOF
+    then do
+      post EndOfInput
+      released
     else if n > 16384
       then throw (InvalidReadCount n)
       else do
@@ -202,6 +317,7 @@ record OwnerState where
 |||
 record Channels (role : Role) (e : Type) (es : List Type) where
   constructor MkChannels
+  lifecycle : Lifecycle
   next : Async e es (Message role)
   releaseRead : Async e es ()
   writeNext : Bits64 -> Async e es ()
@@ -230,6 +346,52 @@ offer s wire scratch sink channels state =
           channels.writeNext n
           pure (MkOwnerState True state.pending)
 
+||| Execute an application command after the owner's admission check.
+||| Updating local stream tracking before draining callbacks avoids registration races.
+|||
+executeTracked : Session role -> WireBuffer -> Lifecycle
+              -> Command role a -> F1 World (CommandResult a)
+executeTracked s buf life (OpenRequest headers mode) t =
+  let status # t := lifecycleStatus life t
+   in if permitsNewStreams status
+        then case execute s buf (OpenRequest headers mode) t of
+          Left err # t => NativeResult (Left err) # t
+          Right sid # t =>
+            let () # t := trackLocalStream life sid t
+             in NativeResult (Right sid) # t
+        else case status.phase of
+          ConnectionClosed => AdmissionFailure DriverClosed # t
+          _ => AdmissionFailure ConnectionDraining # t
+executeTracked s buf life (GoAway last err) t =
+  case execute s buf (GoAway last err) t of
+    Left failure # t => NativeResult (Left failure) # t
+    Right () # t =>
+      let () # t := recordLocalGoAway life (MkGoAwayInfo last (errorCode err)) t
+       in NativeResult (Right ()) # t
+executeTracked s buf _ cmd t =
+  let result # t := execute s buf cmd t
+   in NativeResult result # t
+
+||| Submit NO_ERROR GOAWAY covering the current native and admitted peer cutoff.
+||| The owner commits the admission gate before waking the requester.
+|||
+startDrain : Session role -> Lifecycle -> F1 World (CommandResult GoAwayInfo)
+startDrain s life t =
+  let status # t := lifecycleStatus life t
+   in case status.localGoAway of
+        Just info => NativeResult (Right info) # t
+        Nothing => case lastPeerStream s t of
+          Left err # t => NativeResult (Left err) # t
+          Right last # t =>
+            let admitted # t := admittedPeerCutoff life t
+                cutoff = max last admitted
+             in case submitGoAway s cutoff NoError t of
+                  Left err # t => NativeResult (Left err) # t
+                  Right () # t =>
+                    let info = MkGoAwayInfo cutoff 0
+                        () # t := recordLocalGoAway life info t
+                     in NativeResult (Right info) # t
+
 ||| Apply one inbox message and return the new owner state.
 ||| Command completions do not suspend the owner.
 |||
@@ -245,8 +407,23 @@ handleMessage s input cmdBuf scratch sink channels state (Input n) = do
   pure state
 handleMessage s input cmdBuf scratch sink channels state Written =
   pure (MkOwnerState False state.pending)
+handleMessage s input cmdBuf scratch sink channels state EndOfInput = do
+  status <- lift1 (lifecycleStatus channels.lifecycle)
+  case status.phase of
+    DrainingStreams =>
+      if status.activeStreams == 0
+        then do
+          lift1 (recordEOF channels.lifecycle)
+          pure state
+        else throw PeerEOF
+    _ => throw PeerEOF
 handleMessage s input cmdBuf scratch sink channels state (Invoke cmd reply) = do
-  rc <- lift1 (execute s cmdBuf cmd)
+  rc <- lift1 (executeTracked s cmdBuf channels.lifecycle cmd)
+  drain s scratch sink
+  lift1 (putOnce1 reply rc)
+  pure state
+handleMessage s input cmdBuf scratch sink channels state (StartDrain reply) = do
+  rc <- lift1 (startDrain s channels.lifecycle)
   drain s scratch sink
   lift1 (putOnce1 reply rc)
   pure state
@@ -307,12 +484,12 @@ supervise s transport input output cmdBuf scratch sink use = do
   released <- bqueueOf () 1
   outbound <- bqueueOf Bits64 1
   done <- bqueueOf (Either (Outcome es a) (Outcome es ())) 4
-  let channels : Channels role e es = MkChannels (dequeue inbox) (enqueue released ())
-                            (enqueue outbound)
   bracket
-    (lift1 (ref1 True))
-    (\live => do
-      let c : Connection role e es = MkConnection live (enqueue inbox)
+    (lift1 newLifecycle)
+    (\life => do
+      let channels : Channels role e es =
+            MkChannels life (dequeue inbox) (enqueue released ()) (enqueue outbound)
+      let c : Connection role e es = MkConnection life (enqueue inbox)
       let reader : Async e es () = guaranteeCase
             (readLoop transport input (enqueue inbox) (dequeue released))
             (enqueue done . Right)
@@ -320,7 +497,7 @@ supervise s transport input output cmdBuf scratch sink use = do
             (writeLoop transport output (dequeue outbound) (enqueue inbox))
             (enqueue done . Right)
       let owner : Async e es () = guaranteeCase
-            (ownerLoop s input output cmdBuf scratch sink channels
+            (ownerLoop s input output cmdBuf scratch (trackedSink life sink) channels
                        (MkOwnerState False Nothing))
             (enqueue done . Right)
       let application : Async e es a = guaranteeCase
@@ -330,11 +507,11 @@ supervise s transport input output cmdBuf scratch sink use = do
           withDriverChild owner $
             withDriverChild application $ do
               result <- dequeue done
-              lift1 (write1 live False)
+              lift1 (closeLifecycle life)
               case result of
                 Left app => appResult app
                 Right worker => workerResult worker)
-    (\live => lift1 (write1 live False))
+    (\life => lift1 (closeLifecycle life))
 
 ||| Allocate one fixed-size wire buffer with deterministic scrubbing.
 |||

@@ -216,6 +216,16 @@ static int on_frame(nghttp2_session *native, const nghttp2_frame *f, void *arg)
                 f->hd.flags, code, aux, data, n, NULL, 0);
 }
 
+/* Report serialized GOAWAY, including frames generated internally by nghttp2. */
+static int on_sent(nghttp2_session *native, const nghttp2_frame *f, void *arg)
+{
+    (void)native;
+    if (f->hd.type != NGHTTP2_GOAWAY) return 0;
+    return push(arg, IDRIS_H2_GOAWAY_SENT, 0, f->hd.type, f->hd.flags,
+                f->goaway.error_code, (uint32_t)f->goaway.last_stream_id,
+                f->goaway.opaque_data, f->goaway.opaque_data_len, NULL, 0);
+}
+
 /* Publish submission failures that occur after a frame was queued. */
 static int on_not_sent(nghttp2_session *native, const nghttp2_frame *f,
                        int error, void *arg)
@@ -296,6 +306,7 @@ idris_h2_session *idris_h2_session_new(int32_t server)
     nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cb, on_data);
     nghttp2_session_callbacks_set_on_frame_recv_callback(cb, on_frame);
     nghttp2_session_callbacks_set_on_frame_not_send_callback(cb, on_not_sent);
+    nghttp2_session_callbacks_set_on_frame_send_callback(cb, on_sent);
     nghttp2_session_callbacks_set_on_stream_close_callback(cb, on_close);
     nghttp2_option_set_no_auto_window_update(opt, 1);
     nghttp2_option_set_max_send_header_block_length(opt, H2_HEADER_BYTES);

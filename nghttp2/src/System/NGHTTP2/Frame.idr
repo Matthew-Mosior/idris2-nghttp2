@@ -31,7 +31,7 @@ frameType n = UnknownFrame n
 public export
 data EventKind
   = BeginHeaders | HeaderField | DataChunk | FrameReceived | StreamEnded
-  | SettingReceived | FrameNotSent | UnknownEvent Int32
+  | SettingReceived | FrameNotSent | GoAwaySent | UnknownEvent Int32
 
 ||| Decode the shim event discriminant.
 |||
@@ -44,6 +44,7 @@ eventKind 4 = FrameReceived
 eventKind 5 = StreamEnded
 eventKind 6 = SettingReceived
 eventKind 7 = FrameNotSent
+eventKind 8 = GoAwaySent
 eventKind n = UnknownEvent n
 
 ||| Select either byte slice of the current event.

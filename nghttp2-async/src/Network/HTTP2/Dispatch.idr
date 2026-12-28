@@ -52,6 +52,7 @@ record Slot where
 record DispatchState where
   constructor MkDispatchState
   stopped : Bool
+  draining : Bool
   slots : List Slot
   changed : Deferred World ()
 
@@ -65,14 +66,14 @@ data Dispatcher : Role -> Type where
 
 ||| Keep the state unchanged or publish a replacement stream table.
 |||
-data Change a = Keep a | Replace (List Slot) a
+data Change a = Keep a | Replace (List Slot) a | MarkDraining a
 
 ||| Allocate the initial generation of a dispatcher.
 |||
 newDispatcher : (role : Role) -> DispatchLimits -> F1 World (Dispatcher role)
 newDispatcher role limits t =
   let changed # t := deferred1 t
-      ref # t := ref1 (MkDispatchState False [] changed) t
+      ref # t := ref1 (MkDispatchState False False [] changed) t
    in MkDispatcher role limits ref # t
 
 ||| Commit a pure transition and wake observers of the old generation.
@@ -98,7 +99,9 @@ transition {a} (MkDispatcher _ _ ref) step t =
       case step st of
         Keep result => (st, (result, Nothing))
         Replace entries result =>
-          (MkDispatchState st.stopped entries fresh, (result, Just st.changed))
+          (MkDispatchState st.stopped st.draining entries fresh, (result, Just st.changed))
+        MarkDraining result =>
+          (MkDispatchState st.stopped True st.slots fresh, (result, Just st.changed))
 
 ||| Invalidate the dispatcher and wake all suspended readers and acceptors.
 |||
@@ -106,7 +109,7 @@ closeDispatcher : Dispatcher role -> F1 World ()
 closeDispatcher (MkDispatcher _ _ ref) t =
   let fresh # t := deferred1 t
       old # t := casupdate1 ref
-        (\st => (MkDispatchState True [] fresh, st.changed)) t
+        (\st => (MkDispatchState True st.draining [] fresh, st.changed)) t
       () # t := putDeferred1 old () t
    in () # t
 
@@ -222,6 +225,15 @@ route role limits ev st =
     clientClosure Client event = terminal event
     clientClosure Server _ = False
 
+||| Seal server acceptance once the local GOAWAY is serialized.
+||| Existing unaccepted entries remain available to the application.
+|||
+observeDrain : Dispatcher role -> OwnedEvent -> F1 World ()
+observeDrain d ev = case ev.metadata.kind of
+  GoAwaySent => transition d $ \st =>
+    if st.stopped || st.draining then Keep () else MarkDraining ()
+  _ => unit1
+
 ||| Construct a synchronous event sink for the existing native owner.
 ||| Capacity failure is fatal to the driver rather than silently dropping DATA
 ||| or blocking its progress. Control events bypass the stream queues.
@@ -229,7 +241,8 @@ route role limits ev st =
 export
 dispatchEvent : Dispatcher role -> EventSink -> EventSink
 dispatchEvent d@(MkDispatcher role limits _) control ev t =
-  let result # t := transition d (route role limits ev) t
+  let () # t := observeDrain d ev t
+      result # t := transition d (route role limits ev) t
    in case result of
         Left err => Left err # t
         Right True => Right () # t
@@ -309,6 +322,69 @@ acceptStream d = do
     WaitFor changed => do
       await changed
       acceptStream d
+
+||| Claim a pending stream or finish acceptance after serialized local GOAWAY.
+|||
+pollAcceptOrDrain : DispatchState -> Change (PollResult (Maybe StreamId))
+pollAcceptOrDrain st =
+  if st.stopped then Keep (Rejected DispatcherClosed)
+  else case unaccepted st.slots of
+    Just slot =>
+      let next : Slot
+          next = {accepted := True} slot
+       in Replace (replaceSlot next st.slots) (Available (Just (MkStreamId slot.sid)))
+    Nothing => if st.draining then Keep (Available Nothing)
+                 else Keep (WaitFor st.changed)
+
+||| Accept existing pending requests until local GOAWAY seals the dispatcher.
+||| Nothing means no further server requests will be admitted.
+||| A received peer GOAWAY alone does not seal incoming request acceptance.
+|||
+export
+acceptStreamOrDrain : Has HTTP2Error es => Dispatcher Server
+                   -> Async e es (Maybe StreamId)
+acceptStreamOrDrain d = do
+  result <- lift1 (transition d pollAcceptOrDrain)
+  case result of
+    Available sid => pure sid
+    Rejected err => throw err
+    WaitFor changed => do
+      await changed
+      acceptStreamOrDrain d
+
+||| Wait until every discovered stream has been explicitly released.
+|||
+pollEmpty : DispatchState -> Change (PollResult ())
+pollEmpty st =
+  if st.stopped then Keep (Rejected DispatcherClosed)
+  else case st.slots of
+    [] => Keep (Available ())
+    _ => Keep (WaitFor st.changed)
+
+||| Await queue and lease retirement without a polling loop.
+|||
+awaitEmpty : Has HTTP2Error es => Dispatcher role -> Async e es ()
+awaitEmpty d = do
+  result <- lift1 (transition d pollEmpty)
+  case result of
+    Available () => pure ()
+    Rejected err => throw err
+    WaitFor changed => do
+      await changed
+      awaitEmpty d
+
+||| Begin local draining and wait for native closure and application release.
+||| Existing stream tasks must continue draining and releasing their queues.
+|||
+export
+drainMultiplexedConnection : Has NGHTTP2Error es => Has HTTP2Error es
+                          => Connection role e es -> Dispatcher role
+                          -> Async e es ()
+drainMultiplexedConnection c d = do
+  _ <- beginDrain c
+  awaitDrained c
+  awaitEmpty d
+  flush c
 
 ||| Pop from the front, reversing the rear only when necessary.
 |||
@@ -492,7 +568,8 @@ routeManaged role limits ev st =
 |||
 managedSink : Dispatcher role -> EventSink -> ActionSink
 managedSink d@(MkDispatcher role limits _) control ev t =
-  let result # t := transition d (routeManaged role limits ev) t
+  let () # t := observeDrain d ev t
+      result # t := transition d (routeManaged role limits ev) t
    in case result of
         Left err => Left err # t
         Right (Routed actions) => Right actions # t
@@ -774,3 +851,20 @@ releaseManagedStream m@(MkManaged d) sid = do
     WaitFor changed => do
       await changed
       releaseManagedStream m sid
+
+||| Accept existing managed requests until local GOAWAY seals the dispatcher.
+|||
+export
+acceptManagedStreamOrDrain : Has HTTP2Error es => ManagedDispatcher Server
+                          -> Async e es (Maybe StreamId)
+acceptManagedStreamOrDrain (MkManaged d) = acceptStreamOrDrain d
+
+||| Drain native streams and all managed queues, leases and credit obligations.
+||| Run this in the connection supervisor while stream tasks remain active.
+||| The application must explicitly release each stream.
+|||
+export
+drainManagedConnection : Has NGHTTP2Error es => Has HTTP2Error es
+                      => Connection role e es -> ManagedDispatcher role
+                      -> Async e es ()
+drainManagedConnection c (MkManaged d) = drainMultiplexedConnection c d

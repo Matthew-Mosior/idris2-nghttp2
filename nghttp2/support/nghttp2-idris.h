@@ -24,7 +24,8 @@ enum {
     IDRIS_H2_FRAME = 4,
     IDRIS_H2_STREAM_CLOSE = 5,
     IDRIS_H2_SETTING = 6,
-    IDRIS_H2_FRAME_NOT_SENT = 7
+    IDRIS_H2_FRAME_NOT_SENT = 7,
+    IDRIS_H2_GOAWAY_SENT = 8
 };
 
 const char *idris_h2_version(void);

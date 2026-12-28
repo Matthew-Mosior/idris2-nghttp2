@@ -6,7 +6,8 @@
 
 typedef struct {
     int requests, responses, trailers, resets, closed, settings, ping, goaway;
-    int saw_sensitive, hold_credit;
+    int saw_sensitive, hold_credit, goaway_sent, refused;
+    uint32_t last_goaway, last_sent_goaway;
     size_t data;
     uint8_t expected;
 } observations;
@@ -56,13 +57,22 @@ static void drain(idris_h2_session *s, observations *o)
         if (kind == IDRIS_H2_STREAM_CLOSE) {
             o->closed++;
             if (code == NGHTTP2_CANCEL) o->resets++;
+            if (code == NGHTTP2_REFUSED_STREAM) o->refused++;
         }
         if (kind == IDRIS_H2_SETTING) o->settings++;
         if (kind == IDRIS_H2_FRAME && frame == NGHTTP2_PING) {
             check(n == 8 && !memcmp(a, "12345678", 8), "PING payload");
             o->ping++;
         }
-        if (kind == IDRIS_H2_FRAME && frame == NGHTTP2_GOAWAY) o->goaway++;
+        if (kind == IDRIS_H2_FRAME && frame == NGHTTP2_GOAWAY) {
+            o->goaway++;
+            o->last_goaway = idris_h2_event_field(s, 3);
+        }
+        if (kind == IDRIS_H2_GOAWAY_SENT) {
+            check(frame == NGHTTP2_GOAWAY, "serialized GOAWAY frame type");
+            o->goaway_sent++;
+            o->last_sent_goaway = idris_h2_event_field(s, 3);
+        }
         check(idris_h2_event_pop(s) == 0, "pop event");
     }
 }
@@ -234,6 +244,47 @@ static void closed_credit_check(void)
     idris_h2_session_free(s);
 }
 
+/* Exercise repeated GOAWAY and a request that has not been serialized yet. */
+static void goaway_checks(void)
+{
+    idris_h2_session *c = idris_h2_session_new(0), *s = idris_h2_session_new(1);
+    observations co = {0}, so = {0};
+    check(c && s, "GOAWAY sessions");
+    exchange(c, s, &co, &so);
+    int32_t keep = request(c, 0), retry = request(c, 0);
+    check(keep > 0 && retry > keep, "GOAWAY stream IDs");
+    exchange(c, s, &co, &so);
+    int32_t queued = request(c, 0);
+    check(queued > retry, "queued but unsent request");
+    check(idris_h2_goaway(s, retry, NGHTTP2_NO_ERROR) == 0, "first GOAWAY");
+    pump(s, c, &so, &co);
+    check(co.goaway == 1 && co.last_goaway == (uint32_t)retry,
+          "first peer cutoff");
+    check(so.goaway_sent == 1 && so.last_sent_goaway == (uint32_t)retry,
+          "first serialized cutoff");
+    exchange(c, s, &co, &so);
+    check(co.closed == 1 && co.refused == 1, "unsent request closed");
+    check(so.requests == 2, "unsent request not delivered");
+    check(idris_h2_goaway(s, keep, NGHTTP2_NO_ERROR) == 0, "lower cutoff");
+    exchange(c, s, &co, &so);
+    check(co.goaway == 2 && co.last_goaway == (uint32_t)keep,
+          "lower peer cutoff");
+    check(co.closed == 2 && co.refused == 2, "stream above cutoff refused");
+    check(idris_h2_goaway(s, retry, NGHTTP2_NO_ERROR) == 0, "attempt raised cutoff");
+    exchange(c, s, &co, &so);
+    check(co.goaway == 3 && co.last_goaway == (uint32_t)keep &&
+          so.last_sent_goaway == (uint32_t)keep, "cutoff remains monotone");
+    response(s, keep);
+    uint8_t bytes[] = {0, 0, 0};
+    check(idris_h2_write_data(s, keep, bytes, sizeof(bytes), 1) == 0,
+          "response below cutoff");
+    exchange(c, s, &co, &so);
+    check(co.data == sizeof(bytes) && co.closed == 3 && so.closed == 2,
+          "remaining stream drains successfully");
+    idris_h2_session_free(c);
+    idris_h2_session_free(s);
+}
+
 /* Check malformed input, header limits and event lifetime. */
 static void invalid_checks(void)
 {
@@ -306,6 +357,7 @@ int main(void)
     invalid_checks();
     session_checks();
     closed_credit_check();
+    goaway_checks();
     queue_limit_check();
     puts("PASS: nghttp2 native binding tests");
     return EXIT_SUCCESS;

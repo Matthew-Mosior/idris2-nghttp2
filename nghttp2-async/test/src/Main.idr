@@ -9,6 +9,7 @@ import IO.Async.BQueue
 import IO.Async.Loop.Posix
 import Network.HTTP2
 import Network.HTTP2.Internal.Buffer
+import Network.HTTP2.Internal.Lifecycle
 import System
 
 %default covering
@@ -633,6 +634,186 @@ capacityClient transport =
 managedCapacity : TestAsync ()
 managedCapacity = managedPair capacityClient capacityServer
 
+||| A local cutoff hides new peer streams even before GOAWAY is serialized.
+|||
+lifecycleChecks : TestAsync ()
+lifecycleChecks = do
+  life <- lift1 newLifecycle
+  first <- lift1 (admitEvent life (synthetic 1 BeginHeaders HeadersFrame []))
+  case first of
+    Deliver => pure ()
+    _ => throw InvalidState
+  admitted <- lift1 (admittedPeerCutoff life)
+  ensure (admitted == 1)
+  lift1 (recordLocalGoAway life (MkGoAwayInfo 1 0))
+  refused <- lift1 (admitEvent life (synthetic 3 BeginHeaders HeadersFrame []))
+  case refused of
+    Suppress [ResetOwnerStream sid RefusedStream] =>
+      ensure (sid.streamId == 3)
+    _ => throw InvalidState
+  dataAction <- lift1 (admitEvent life (synthetic 3 DataChunk DataFrame [1,2]))
+  case dataAction of
+    Suppress [ReturnConnectionCredit 2] => pure ()
+    _ => throw InvalidState
+  cutoff <- lift1 (admittedPeerCutoff life)
+  ensure (cutoff == 1)
+  before <- lift1 (lifecycleStatus life)
+  ensure (before.activeStreams == 2 && not (permitsNewStreams before))
+  lift1 (observeClosure life (synthetic 3 StreamEnded DataFrame []))
+  after <- lift1 (lifecycleStatus life)
+  ensure (after.activeStreams == 1)
+  lift1 (observeClosure life (synthetic 1 StreamEnded DataFrame []))
+  empty <- lift1 (lifecycleStatus life)
+  ensure (empty.activeStreams == 0)
+
+||| Two existing managed streams finish normally after graceful GOAWAY.
+|||
+gracefulServer : Transport Poll [NGHTTP2Error, HTTP2Error] -> TestAsync ()
+gracefulServer transport =
+  withManagedDriver Server transport defaultDispatchLimits discard $ \c,d => do
+    a <- acceptManagedStream d
+    b <- acceptManagedStream d
+    managedHeaders d a
+    managedHeaders d b
+    info <- beginDrain c
+    ensure (info.lastStreamId == b.streamId && info.wireError == 0)
+    status <- connectionStatus c
+    ensure (status.activeStreams == 2 && not (permitsNewStreams status))
+    again <- beginDrain c
+    ensure (again.lastStreamId == info.lastStreamId)
+    flush c
+    next <- acceptManagedStreamOrDrain d
+    case next of
+      Nothing => pure ()
+      Just _ => throw InvalidState
+    command c (Respond b [header ":status" "200"] StreamingBody)
+    command c (WriteData b [4,5,6] EndStream)
+    flush c
+    command c (Respond a [header ":status" "200"] StreamingBody)
+    command c (WriteData a [1,2,3] EndStream)
+    flush c
+    aCode <- managedEnd d a
+    bCode <- managedEnd d b
+    ensure (aCode == 0 && bCode == 0)
+    drainManagedConnection c d
+
+||| GOAWAY rejects new local requests while existing requests complete.
+|||
+gracefulClient : Transport Poll [NGHTTP2Error, HTTP2Error] -> TestAsync ()
+gracefulClient transport =
+  withManagedDriver Client transport defaultDispatchLimits discard $ \c,d => do
+    let headers = [header ":method" "GET", header ":scheme" "http",
+                   header ":authority" "localhost", header ":path" "/"]
+    a <- openManagedStream c d headers NoBody
+    b <- openManagedStream c d headers NoBody
+    flush c
+    info <- awaitPeerGoAway c
+    ensure (info.lastStreamId == b.streamId && info.wireError == 0)
+    status <- connectionStatus c
+    ensure (not (permitsNewStreams status) && not (peerDidNotProcess status a))
+    result <- attempt (the (TestAsync StreamId) (openManagedStream c d headers NoBody))
+    case result of
+      Left (There (Here ConnectionDraining)) => pure ()
+      _ => throw InvalidState
+    first <- managedResponse d a []
+    second <- managedResponse d b []
+    ensure (first == [1,2,3] && second == [4,5,6])
+    awaitDrained c
+    finished <- connectionStatus c
+    ensure (finished.activeStreams == 0)
+
+||| Verify graceful shutdown with two independently completing requests.
+|||
+gracefulRoundTrip : TestAsync ()
+gracefulRoundTrip = managedPair gracefulClient gracefulServer
+
+||| Notify the client of the second GOAWAY when its cutoff is reduced to 1.
+|||
+loweredSink : Once World () -> EventSink
+loweredSink signal ev t = case (ev.metadata.kind, ev.metadata.frame) of
+  (FrameReceived, GoAwayFrame) =>
+    if ev.metadata.auxiliary == 1
+      then let () # t := putOnce1 signal () t in Right () # t
+      else Right () # t
+  _ => Right () # t
+
+||| Send repeated GOAWAY frames, closing only the stream above the new cutoff.
+|||
+cutoffServer : Transport Poll [NGHTTP2Error, HTTP2Error] -> TestAsync ()
+cutoffServer transport =
+  withManagedDriver Server transport defaultDispatchLimits discard $ \c,d => do
+    a <- acceptManagedStream d
+    b <- acceptManagedStream d
+    managedHeaders d a
+    managedHeaders d b
+    command c (GoAway b.streamId NoError)
+    flush c
+    command c (GoAway a.streamId NoError)
+    flush c
+    _ <- managedEnd d b
+    command c (Respond a [header ":status" "200"] StreamingBody)
+    command c (WriteData a [1] EndStream)
+    flush c
+    status <- managedEnd d a
+    ensure (status == 0)
+    drainManagedConnection c d
+
+||| Classify an above-cutoff stream without replaying application data.
+|||
+cutoffClient : Transport Poll [NGHTTP2Error, HTTP2Error] -> TestAsync ()
+cutoffClient transport = do
+  signal <- lift1 once1
+  withManagedDriver Client transport defaultDispatchLimits (loweredSink signal) $ \c,d => do
+    let headers = [header ":method" "GET", header ":scheme" "http",
+                   header ":authority" "localhost", header ":path" "/"]
+    a <- openManagedStream c d headers NoBody
+    b <- openManagedStream c d headers NoBody
+    flush c
+    awaitOnce signal
+    status <- connectionStatus c
+    ensure (peerDidNotProcess status b && not (peerDidNotProcess status a))
+    code <- managedEnd d b
+    ensure (code == 7)
+    bytes <- managedResponse d a []
+    ensure (bytes == [1])
+    awaitDrained c
+
+||| Verify monotonically lowered peer cutoff and surviving stream delivery.
+|||
+cutoffRoundTrip : TestAsync ()
+cutoffRoundTrip = managedPair cutoffClient cutoffServer
+
+||| An idle shutdown can observe EOF without treating it as worker failure.
+|||
+gracefulEOF : TestAsync ()
+gracefulEOF = do
+  eof <- lift1 once1
+  let transport : Transport Poll [NGHTTP2Error, HTTP2Error] =
+        MkTransport (\_ => awaitOnce eof) (\_,_,n => pure n)
+  withDriver Client transport discard $ \c => do
+    before <- attempt (the (TestAsync ()) (awaitDrained c))
+    case before of
+      Left (There (Here ConnectionNotDraining)) => pure ()
+      _ => throw InvalidState
+    drainConnection c
+    lift1 (putOnce1 eof 0)
+    awaitPeerEOF c
+    status <- connectionStatus c
+    ensure (status.receivedEOF && status.activeStreams == 0)
+
+||| EOF without GOAWAY remains an error rather than pretending to be graceful.
+|||
+unexpectedEOF : TestAsync ()
+unexpectedEOF = do
+  waiting <- bqueueOf () 1
+  let transport : Transport Poll [NGHTTP2Error, HTTP2Error] =
+        MkTransport (\_ => pure 0) (\_,_,n => pure n)
+  result <- attempt (the (TestAsync ())
+    (withDriver Client transport discard (\_ => dequeue waiting)))
+  case result of
+    Left (There (Here PeerEOF)) => pure ()
+    _ => throw InvalidState
+
 ||| Run the asynchronous HTTP/2 tests through the POSIX event loop.
 |||
 main : IO ()
@@ -648,7 +829,12 @@ main = simpleApp $ do
     dispatchClosed
     muxRoundTrip
     managedRoundTrip
-    managedCapacity))
+    managedCapacity
+    lifecycleChecks
+    gracefulRoundTrip
+    cutoffRoundTrip
+    gracefulEOF
+    unexpectedEOF))
   case result of
     Right () => liftIO (putStrLn "PASS: nghttp2 asynchronous driver tests")
     Left (Here e) => liftIO (putStrLn ("FAIL: " ++ show e) >> exitFailure)

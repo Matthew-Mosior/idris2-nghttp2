@@ -24,6 +24,8 @@ data HTTP2Error
   | StreamNotDrained Int32
   | StreamHandlerActive Int32
   | ManagedStreamCanceled Int32
+  | ConnectionDraining
+  | ConnectionNotDraining
 
 ||| Render driver errors without exposing payload contents.
 |||
@@ -48,3 +50,5 @@ Show HTTP2Error where
   show (StreamNotDrained sid) = "HTTP/2 stream not drained: " ++ show sid
   show (StreamHandlerActive sid) = "HTTP/2 stream handler active: " ++ show sid
   show (ManagedStreamCanceled sid) = "HTTP/2 stream canceled: " ++ show sid
+  show ConnectionDraining = "HTTP/2 connection is draining"
+  show ConnectionNotDraining = "HTTP/2 connection has not begun draining"

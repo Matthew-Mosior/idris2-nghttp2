@@ -16,6 +16,8 @@ modules    = Network.HTTP2
            , Network.HTTP2.Error
            , Network.HTTP2.Event
            , Network.HTTP2.Command
+           , Network.HTTP2.Lifecycle
+           , Network.HTTP2.Internal.Lifecycle
            , Network.HTTP2.Connection
            , Network.HTTP2.Dispatch
            , Network.HTTP2.Internal.Buffer
