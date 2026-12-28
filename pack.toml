@@ -10,8 +10,8 @@ path = "nghttp2-async"
 ipkg = "nghttp2-async.ipkg"
 test = "test/test.ipkg"
 
-[custom.all.resource-pool]
-type = "github"
-url = "https://github.com/Matthew-Mosior/idris2-resource-pool"
-commit = "f6e017698b0f1336bf812fe8b2a1ef1eacfae82f"
-ipkg = "resource-pool.ipkg"
+[custom.all.nghttp2-transport]
+type = "local"
+path = "nghttp2-transport"
+ipkg = "nghttp2-transport.ipkg"
+test = "test/test.ipkg"

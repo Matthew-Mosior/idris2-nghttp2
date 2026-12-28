@@ -1,0 +1,26 @@
+package nghttp2-transport
+
+version    = 0.1.0
+authors    = "Matthew Mosior"
+license    = "BSD-3 Clause"
+brief      = "Asynchronous TCP and TLS transports for HTTP/2"
+sourcedir  = "src"
+depends    = base
+           , nghttp2
+           , nghttp2-async
+           , openssl
+           , async
+           , async-posix
+           , posix
+           , cptr
+           , ref1
+           , elin
+modules    = Network.HTTP2.Transports
+           , Network.HTTP2.Transport.Error
+           , Network.HTTP2.Transport.Poller
+           , Network.HTTP2.Transport.TCP
+           , Network.HTTP2.Transport.TLS
+           , Network.HTTP2.Transport.Internal.Native
+           , Network.HTTP2.Transport.Internal.Deadline
+prebuild   = "make -C support"
+preinstall = "make -C support install"

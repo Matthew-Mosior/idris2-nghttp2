@@ -2,3 +2,6 @@ build/
 nghttp2/support/.native/
 nghttp2/support/*.so
 nghttp2/support/*.dylib
+nghttp2-transport/support/*.so
+nghttp2-transport/support/*.dylib
+nghttp2-transport/support/.native/

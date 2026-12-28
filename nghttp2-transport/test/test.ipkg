@@ -1,0 +1,18 @@
+package nghttp2-transport-test
+
+sourcedir  = "src"
+depends    = base
+           , nghttp2
+           , nghttp2-async
+           , nghttp2-transport
+           , openssl
+           , cptr
+           , ref1
+           , elin
+           , async
+           , async-posix
+           , posix
+modules    = Fixtures
+main       = Main
+executable = nghttp2-transport-test
+postbuild  = "make -C ../support test-install"
