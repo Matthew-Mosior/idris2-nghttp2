@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ubuntu-24.04
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install native dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config curl
+          scripts/install-nghttp2.sh "$HOME/.local/nghttp2"
+          echo "PKG_CONFIG_PATH=$HOME/.local/nghttp2/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$HOME/.local/nghttp2/lib" >> "$GITHUB_ENV"
+      - name: Install native dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew list libnghttp2 >/dev/null 2>&1 || brew install libnghttp2
+          brew list pkg-config >/dev/null 2>&1 || brew install pkg-config
+          echo "PKG_CONFIG_PATH=$(brew --prefix libnghttp2)/lib/pkgconfig" >> "$GITHUB_ENV"
+      - name: Build and test
+        run: |
+          make -C nghttp2/support CFLAGS="-O2 -Wall -Wextra -Wpedantic -Werror" all test-c
+      - name: Sanitizers (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          make -C nghttp2/support clean
+          make -C nghttp2/support CFLAGS="-O1 -g -Wall -Wextra -Wpedantic -Werror -fsanitize=address,undefined" LDFLAGS="-fsanitize=address,undefined" test-c
+
+  idris:
+    timeout-minutes: 30
+    runs-on: ubuntu-24.04
+    container: ghcr.io/stefan-hoeck/idris2-pack:latest
+    env:
+      IDRIS2_CG: chez
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install native dependencies
+        run: |
+          apt-get update
+          apt-get install -y build-essential pkg-config curl
+          bash scripts/install-nghttp2.sh "$HOME/.local/nghttp2"
+          echo "PKG_CONFIG_PATH=$HOME/.local/nghttp2/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$HOME/.local/nghttp2/lib" >> "$GITHUB_ENV"
+      - name: Build and test Idris2
+        shell: bash
+        run: |
+          # Approve build hooks only in the disposable CI environment.
+          printf '\n[install]\nsafety-prompt = false\n' >> pack.toml
+          make -C nghttp2 all test
+          make -C async all test
