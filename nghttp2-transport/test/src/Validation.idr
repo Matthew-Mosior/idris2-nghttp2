@@ -238,12 +238,11 @@ descriptorCount = do
     Left _ => require "cannot enumerate /dev/fd" False >> pure 0
     Right entries => pure (length (filter (\s => s /= "." && s /= "..") entries))
 
-||| Run a real server and one counted physical connection with multiplexed echo.
-||| A canceled pool worker may cause an expected peer EOF during teardown.
+||| Reuse one physical connection over repeated concurrent streaming batches.
 |||
 export
-stressRoundTrip : String -> Bool -> Factory -> Factory -> ValidationAsync ()
-stressRoundTrip scheme benchmark client serverFactory = do
+stressBatches : String -> Bool -> Nat -> Factory -> Factory -> ValidationAsync ()
+stressBatches scheme benchmark rounds client serverFactory = do
   beforeFDs <- descriptorCount
   withHTTP2Server ({drainGrace := fromNano 5000000000} defaultServerConfig) echoHandler $ \server => do
     admission <- tryServeConnection server serverFactory
@@ -258,7 +257,7 @@ stressRoundTrip scheme benchmark client serverFactory = do
           let chunks : Nat = if benchmark then 64 else 20
           let markers : List Bits8 = [11,22,33,44,55,66,77,88]
           before <- liftIO (clockTime Monotonic)
-          times <- batch pool scheme chunks markers
+          times <- map concat (traverse (\_ => batch pool scheme chunks markers) (Data.List.replicate rounds ()))
           after <- liftIO (clockTime Monotonic)
           if benchmark then report scheme (length markers) chunks
                               (toNano (timeDifference after before)) times else pure ()
@@ -271,6 +270,13 @@ stressRoundTrip scheme benchmark client serverFactory = do
   liftIO (putStrLn ("Descriptor count " ++ scheme ++ " before=" ++ show beforeFDs ++
     " after=" ++ show afterFDs))
   require "descriptor count did not grow after multiplexed transport scope" (afterFDs <= beforeFDs)
+
+||| Run a real server and one counted physical connection with multiplexed echo.
+||| A canceled pool worker may cause an expected peer EOF during teardown.
+|||
+export
+stressRoundTrip : String -> Bool -> Factory -> Factory -> ValidationAsync ()
+stressRoundTrip scheme benchmark client serverFactory = stressBatches scheme benchmark 1 client serverFactory
 
 ||| Run the same stress scenario over a real loopback TCP transport.
 |||

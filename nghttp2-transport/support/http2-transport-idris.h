@@ -10,4 +10,6 @@ int64_t idris_http2_connect_status(int fd);
 int64_t idris_http2_duplicate(int fd);
 uint32_t idris_http2_poll_invalid(void);
 
+int64_t idris_http2_shutdown_write(int fd);
+
 #endif

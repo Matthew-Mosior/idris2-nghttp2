@@ -16,6 +16,7 @@ import Network.HTTP2
 import Network.HTTP2.Internal.Buffer
 import Network.HTTP2.Transports
 import System
+import System.Clock
 import Validation
 
 %default covering
@@ -497,6 +498,38 @@ reportResult result =
     Left (There (There (There (Here e)))) => liftIO (putStrLn ("FAIL: " ++ show e) >> exitFailure)
     Left (There (There (There (There (Here e))))) => liftIO (putStrLn ("FAIL: " ++ show e) >> exitFailure)
 
+||| Successful owning shutdown must not reset a peer with unread inbound data.
+|||
+tcpDrainChecks : TestAsync ()
+tcpDrainChecks =
+  withTCPListener {d = AF_INET} (IP4 [127,0,0,1] 0) 8 $ \listener => do
+    addr <- getsockname listener
+    sent <- lift1 deferred1
+    let server : TestAsync () = withAcceptedTCP listener (\_ => await sent)
+    bracket (start server) (\fiber => do
+      withTCPClient {d = AF_INET} (fromNano 3000000000) addr $ \transport =>
+        withBuffer 16384 $ \buf => do
+          eliftEither (writeSlice buf 0 [1,2,3,4])
+          sendSlice transport buf 0 4
+          lift1 (putDeferred1 sent ())
+          ensure (!(transport.readSome buf) == 0)
+      recover !(join fiber)) cancel
+
+||| Check exact ranges, zero-length slices and overlapping compaction.
+|||
+bufferChecks : TestAsync ()
+bufferChecks = withBuffer 16 $ \buf => do
+  eliftEither (writeSlice buf 2 [1,2,3,4,5,6])
+  ensure (!(eliftEither (readSlice buf 2 6)) == [1,2,3,4,5,6])
+  eliftEither (compact buf 4 4)
+  ensure (!(eliftEither (readSlice buf 0 4)) == [3,4,5,6])
+  ensure (!(eliftEither (readSlice buf 16 0)) == [])
+  eliftEither (writeSlice buf 16 [])
+  result <- attempt (the (TestAsync (List Bits8)) (eliftEither (readSlice buf 15 2)))
+  case result of
+    Left (There (Here InvalidBufferRange)) => pure ()
+    _ => throw InvalidState
+
 ||| Execute the transport checks in the POSIX event loop.
 |||
 checks : Async Poll [] ()
@@ -504,10 +537,12 @@ checks = do
   result <- attempt (the (TestAsync ()) (do
     liftIO (putStrLn "Poller registration, cancellation and ownership")
     pollerChecks
+    bufferChecks
     liftIO (putStrLn "Concurrent POSIX readiness")
     concurrentPollChecks
     liftIO (putStrLn "TCP round trip")
     tcpChecks
+    bounded "TCP orderly shutdown with unread input" tcpDrainChecks
     liftIO (putStrLn "TCP nonzero write offset")
     withTCPListener {d = AF_INET} (IP4 [127,0,0,1] 0) 8 $ \listener => do
       addr <- getsockname listener
@@ -581,6 +616,89 @@ clientMode secure raw =
               else exitFailure
     Nothing => exitFailure
 
+||| Profile list conversion and overlapping copies independently of network I/O.
+|||
+bufferProfile : TestAsync ()
+bufferProfile = withBuffer 16384 $ \buf => do
+  let bytes : List Bits8 = Data.List.replicate 16384 37
+  before <- liftIO (clockTime Monotonic)
+  traverse_ (\_ => do
+    eliftEither (writeSlice buf 0 bytes)
+    eliftEither (compact buf 4096 12288)
+    ensure (!(eliftEither (readSlice buf 0 12288)) == Data.List.replicate 12288 37))
+    (Data.List.replicate 100 ())
+  after <- liftIO (clockTime Monotonic)
+  liftIO (putStrLn ("PROFILE buffer batches=100 elapsed_ns=" ++
+    show (toNano (timeDifference after before))))
+
+||| Profile registration and readiness delivery across distinct descriptors.
+|||
+pollProfile : TestAsync ()
+pollProfile =
+  withTCPListener {d = AF_INET} (IP4 [127,0,0,1] 0) 8 $ \listener => do
+    addr <- getsockname listener
+    withConnectedSocket {d = AF_INET} (fromNano 3000000000) addr $ \client =>
+      withAcceptedSocket listener $ \_ =>
+        bracket (lift1 transportPoller) (\p => do
+          count <- lift1 (ref1 (the Nat 0))
+          before <- liftIO (clockTime Monotonic)
+          traverse_ (\_ => do
+            fd <- dup client
+            ignore (lift1 (p.pollFile fd POLLOUT True (countReady count POLLOUT))))
+            (Data.List.replicate 128 ())
+          registered <- liftIO (clockTime Monotonic)
+          lift1 p.poll
+          after <- liftIO (clockTime Monotonic)
+          ensure (!(lift1 (read1 count)) == 128)
+          liftIO (putStrLn ("PROFILE poll descriptors=128 register_ns=" ++
+            show (toNano (timeDifference registered before)) ++ " poll_dispatch_ns=" ++
+            show (toNano (timeDifference after registered)))))
+          (\p => lift1 p.release)
+
+||| Repeat real transport lifetimes and reuse each connection for many batches.
+|||
+soak : Nat -> Nat -> TestAsync ()
+soak cycles batches = traverse_ (\_ => do
+  bounded "TCP soak cycle" $
+    withTCPListener {d = AF_INET} (IP4 [127,0,0,1] 0) 8 $ \listener => do
+      addr <- getsockname listener
+      stressBatches "http" False batches
+        (tcpClientFactory {d = AF_INET} (fromNano 3000000000) addr)
+        (tcpAcceptFactory listener)
+  bounded "TLS soak cycle" $
+    withContextM $ \lib =>
+      withTLSContextM lib (ClientTLS TLS13Only) $ \client =>
+        withTLSContextM lib (ServerTLS TLS13Only NoClientAuth) $ \server => do
+          configure lib client server
+          configureHTTP2ALPN client
+          configureHTTP2ALPN server
+          withTCPListener {d = AF_INET} (IP4 [127,0,0,1] 0) 8 $ \listener => do
+            addr <- getsockname listener
+            stressBatches "https" False batches
+              (tlsClientFactory {d = AF_INET} (fromNano 3000000000)
+                defaultTLSDeadlines client addr (PeerDNS "tls.example.test"))
+              (tlsAcceptFactory defaultTLSDeadlines server listener))
+  (Data.List.replicate cycles ())
+
+||| Report completion both inside and outside the scheduler's teardown.
+|||
+schedulerOnly : Bool -> IO ()
+schedulerOnly local = do
+  let action : Async Poll [] () = do
+        ignore (parTraverse (\_ => sleep (fromNano 1000000)) (Data.List.replicate 128 ()))
+        liftIO (putStrLn "Scheduler callback completed")
+  if local then transportApp action else simpleApp action
+  putStrLn "Scheduler returned"
+
+||| Parse positive iteration counts and reject unbounded or invalid requests.
+|||
+soakMode : String -> String -> IO ()
+soakMode rawCycles rawBatches =
+  case (parsePositive {a = Nat} rawCycles, parsePositive {a = Nat} rawBatches) of
+    (Just (S c), Just (S b)) =>
+      transportApp (attempt (soak (S c) (S b)) >>= reportResult)
+    _ => exitFailure
+
 ||| Run normal checks, an optional benchmark, or one external peer mode.
 |||
 main : IO ()
@@ -588,6 +706,14 @@ main = do
   args <- getArgs
   case drop 1 args of
     [] => transportApp checks
+    ["--scheduler-only"] => schedulerOnly True
+    ["--upstream-scheduler-only"] => schedulerOnly False
+    ["--tcp-roundtrips", count] => case parsePositive {a = Nat} count of
+      Just (S n) => transportApp (attempt (traverse_ (\_ => bounded "TCP round trip" (tcpChecks >> tcpDrainChecks))
+        (Data.List.replicate (S n) ())) >>= reportResult)
+      _ => exitFailure
+    ["--soak", cycles, batches] => soakMode cycles batches
+    ["--profile"] => runMode (bufferProfile >> pollProfile)
     ["--benchmark"] => runMode benchmark
     ["--serve-tcp"] => runMode (external False Nothing)
     ["--serve-tls"] => runMode (external True Nothing)

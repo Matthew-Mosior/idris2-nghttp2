@@ -39,3 +39,9 @@ prim__duplicate : Int32 -> PrimIO Int64
 export
 %foreign "C:idris_http2_poll_invalid, http2-transport-idris"
 prim__pollInvalid : PrimIO Bits32
+
+||| Send a TCP FIN without closing the read direction.
+|||
+export
+%foreign "C:idris_http2_shutdown_write, http2-transport-idris"
+prim__shutdownWrite : Int32 -> PrimIO Int64

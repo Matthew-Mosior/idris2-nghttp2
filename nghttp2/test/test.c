@@ -4,6 +4,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__linux__) && defined(__SANITIZE_ADDRESS__)
+/* GCC exposes the allocator metric via libasan, even without its header. */
+extern size_t __sanitizer_get_current_allocated_bytes(void);
+#endif
+
 typedef struct {
     int requests, responses, trailers, resets, closed, settings, ping, goaway;
     int saw_sensitive, hold_credit, goaway_sent, refused;
@@ -372,6 +377,15 @@ int main(void)
     printf("nghttp2 %s\n", idris_h2_version());
     invalid_checks();
     session_checks();
+#if defined(__linux__) && defined(__SANITIZE_ADDRESS__)
+    size_t heap_before = __sanitizer_get_current_allocated_bytes();
+#endif
+    for (unsigned i = 0; i < 100; i++) session_checks();
+#if defined(__linux__) && defined(__SANITIZE_ADDRESS__)
+    size_t heap_after = __sanitizer_get_current_allocated_bytes();
+    printf("Native live heap before=%zu after=%zu\n", heap_before, heap_after);
+    check(heap_after <= heap_before, "live native heap grew after session cleanup");
+#endif
     closed_credit_check();
     goaway_checks();
     queue_limit_check();

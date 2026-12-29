@@ -58,3 +58,15 @@ test-c: .native/test
 clean:
 	rm -rf .native
 	rm -f $(TARGET).so $(TARGET).dylib
+
+
+# Keep instrumented binaries separate from the installed FFI library.
+.PHONY: test-sanitize
+SANITIZER_FLAGS ?= -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
+
+.native/test-sanitize: ../test/test.c http2-transport-idris.c http2-transport-idris.h Makefile
+	mkdir -p .native
+	$(CC) $(CPPFLAGS) $(SANITIZER_FLAGS) -std=c11 -I. ../test/test.c http2-transport-idris.c $(LDFLAGS)  -o $@
+
+test-sanitize: .native/test-sanitize
+	.native/test-sanitize

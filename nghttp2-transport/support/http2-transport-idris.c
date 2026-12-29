@@ -78,3 +78,8 @@ int64_t idris_http2_duplicate(int fd) {
 uint32_t idris_http2_poll_invalid(void) {
     return (uint32_t)POLLNVAL;
 }
+
+/* Preserve the read direction while finishing the local write direction. */
+int64_t idris_http2_shutdown_write(int fd) {
+    return shutdown(fd, SHUT_WR) < 0 ? -(int64_t)errno : 0;
+}

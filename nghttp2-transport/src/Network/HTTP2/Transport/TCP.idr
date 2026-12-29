@@ -1,6 +1,7 @@
 module Network.HTTP2.Transport.TCP
 
 import Data.C.Array
+import Network.HTTP2.Internal.Buffer
 import IO.Async.Socket
 import Network.HTTP2.Error
 import Network.HTTP2.Pool
@@ -104,6 +105,28 @@ withConnectedSocket duration addr use =
     deadline duration TCPConnectTimeout (connectSocket sock addr)
     use sock) close'
 
+||| Consume unread bytes until the peer finishes its half of the connection.
+||| The application callback and its children must already have stopped.
+|||
+drainTCP : Transport e es -> WireBuffer -> Async e es ()
+drainTCP transport buf = do
+  n <- transport.readSome buf
+  if n == 0 then pure () else drainTCP transport buf
+
+||| On successful owned transport shutdown, send FIN before closing the fd.
+||| Bound the peer drain so a peer cannot indefinitely retain a connection.
+||| Cancellation and callback failure still close immediately.
+|||
+withOwnedTCP : PollH e => TimerH e => Has Errno es => Has HTTP2Error es
+            => Has TransportError es => Socket d
+            -> (Transport e es -> Async e es a) -> Async e es a
+withOwnedTCP sock use = withTCPSocket sock $ \transport => do
+  result <- use transport
+  ignore (retryIO (cast sock) POLLOUT (prim__shutdownWrite (nativeFD sock)))
+  deadline (fromNano 3000000000) TCPShutdownTimeout
+    (withBuffer 16384 (drainTCP transport))
+  pure result
+
 ||| Scope a connected plaintext HTTP/2 prior-knowledge transport.
 |||
 export
@@ -112,7 +135,7 @@ withTCPClient : {d : Domain} -> PollH e => TimerH e => Has Errno es
              => Clock Duration -> Addr d -> (Transport e es -> Async e es a)
              -> Async e es a
 withTCPClient duration addr use =
-  withConnectedSocket duration addr (\sock => withTCPSocket sock use)
+  withConnectedSocket duration addr (\sock => withOwnedTCP sock use)
 
 ||| Create a fresh client transport for a connection pool.
 |||
@@ -168,14 +191,16 @@ withAcceptedSocket listener use =
 ||| Accept one plaintext HTTP/2 transport within its owning scope.
 |||
 export
-withAcceptedTCP : PollH e => Has Errno es => Has HTTP2Error es => Socket d
+withAcceptedTCP : PollH e => TimerH e => Has Errno es => Has HTTP2Error es
+               => Has TransportError es => Socket d
                -> (Transport e es -> Async e es a) -> Async e es a
-withAcceptedTCP listener use = withAcceptedSocket listener (\sock => withTCPSocket sock use)
+withAcceptedTCP listener use = withAcceptedSocket listener (\sock => withOwnedTCP sock use)
 
 ||| Admit a worker before accepting a socket, with no detached descriptor.
 ||| A pending accept occupies a server connection permit.
 |||
 export
-tcpAcceptFactory : PollH e => Has Errno es => Has HTTP2Error es
+tcpAcceptFactory : PollH e => TimerH e => Has Errno es => Has HTTP2Error es
+                => Has TransportError es
                 => Socket d -> TransportFactory e es
 tcpAcceptFactory = withAcceptedTCP

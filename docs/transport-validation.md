@@ -98,19 +98,64 @@ includes pool admission and first-connection establishment. The timed
 batch excludes subsequent cancellation and teardown checks. Use repeated
 runs on an idle machine with fixed worker count for comparisons.
 
-This is a baseline for the current list-backed DATA representation and
-portable poller, not a production throughput guarantee. There are no
-performance pass/fail thresholds. The matrix and benchmark currently
-target modest, bounded local workloads. High connection counts, long
-soak tests, heap profiling and independent HTTP/2 conformance tests remain
-follow-up work.
+Timing is observational, not a production throughput guarantee. There
+are no performance pass/fail thresholds.
+
+## Soak, teardown and native memory diagnostics
+
+```sh
+IDRIS2_ASYNC_THREADS=4 make soak-transport SOAK_CYCLES=10 SOAK_BATCHES=10
+make test-transport-tcp-repeat TCP_ROUNDTRIPS=50
+make test-transport-teardown TEARDOWN_REPEATS=25
+make profile-transport
+make test-sanitize
+```
+
+Each soak cycle establishes fresh TCP and authenticated TLS connections.
+Each physical connection serves repeated eight-stream duplex batches,
+then runs cancellation and reuse checks. Each cycle has its own bounded
+deadline and checks descriptor counts. The default test suite remains
+short. Use an external wall-clock watchdog for unattended long runs.
+
+The teardown matrix compares the transport-local poller with upstream
+`simpleApp` without HTTP/2 sessions or network sockets. Each scheduler
+runs a batch of short timer fibers and prints distinct callback-completion
+and scheduler-return markers. The shell harness records exit status for
+every iteration and fails if any process fails. This distinguishes
+scheduler failures from successful protocol assertions but does not in
+itself establish the root cause of a crash.
+
+The microprofile measures checked list conversion and overlapping
+compaction, plus descriptor duplication, registration and poll delivery for 128 distinct
+descriptors. Registration uses persistent descriptor buckets instead of
+scanning unrelated registrations. Snapshots combine readiness interest
+within each bucket, preserving identity-specific cancellation. The
+buffer implementation validates full slice bounds before indexing native
+memory directly, avoiding repeated runtime Fin construction. The public
+list-backed DATA representation remains unchanged.
+
+The sanitizer targets compile independent native test executables using
+AddressSanitizer and UndefinedBehaviorSanitizer and do not replace the
+installed shims. The native session test repeats full allocation and
+release cycles. Linux GCC AddressSanitizer builds also compare live
+allocated bytes before and after 100 warmed session cycles. This is an
+aggregate heap growth check, not a substitute for a leak backtrace. On platforms with LeakSanitizer support, run
+`ASAN_OPTIONS=detect_leaks=1 make test-sanitize`. On macOS, use Instruments
+or `leaks --atExit -- <native test executable>` separately as appropriate.
+These native tests do not inspect the Chez managed heap or all allocations
+in dynamically linked dependencies.
 
 ## Current high-worker findings
 
-On Linux with the Chez backend, the four- and eight-worker configurations
-can complete every application assertion but intermittently exit with a
-segmentation fault. An eight-worker run also observed ECONNRESET in the
-ordinary TCP round trip. Treat these as real failures even if a PASS line
-was printed. The underlying cause has not been isolated. Repeated worker
-matrix runs are a prerequisite for declaring the transport stable at those
-worker counts. The harness does not suppress either failure.
+The earlier intermittent process-teardown segmentation fault and TCP
+ECONNRESET remain distinct failure classes. Successful owned TCP scopes
+now finish with a bounded FIN/EOF exchange instead of immediately closing
+a socket that may contain unread data. A regression exercises the unread
+input case explicitly. This addresses a plausible reset mechanism rather
+than establishing the cause of every historical reset.
+
+Idris2's Chez thread-wait implementation uses a semaphore posted before
+the worker thread exits, rather than joining the native thread itself.
+This is a teardown-race hypothesis, not a verified diagnosis. The
+scheduler diagnostics intentionally do not change Idris2 or async,
+suppress signals, or ignore failing process exit codes.

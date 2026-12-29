@@ -58,6 +58,16 @@ readiness registration when selected by the application.
 DNS resolution is not performed by these adapters. Specify an IPv4 or IPv6
 address and the matching domain explicitly when needed.
 
+On successful completion of an owning plaintext transport callback,
+`withTCPClient` and `withAcceptedTCP` half-close the write direction
+and consume remaining peer bytes until EOF. This avoids an abortive close
+when the kernel still holds unread input. The drain has a three-second
+deadline and reports `TCPShutdownTimeout` on expiry. The accepting
+factory therefore also requires `TimerH` and `TransportError`.
+Callbacks must join all I/O children before returning. Failed or canceled
+callbacks still close immediately. Borrowed sockets and the raw TCP
+socket scopes retain their previous ownership and shutdown semantics.
+
 Plaintext TCP uses HTTP/2 prior knowledge, not HTTP/1.1 Upgrade or h2c
 negotiation. Do not send sensitive credentials over plaintext transport.
 

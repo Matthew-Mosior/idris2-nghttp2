@@ -51,3 +51,31 @@ clean:
 	rm -rf nghttp2-async/build nghttp2-async/test/build
 	$(MAKE) -C nghttp2-transport/support clean
 	rm -rf nghttp2-transport/build nghttp2-transport/test/build
+
+SOAK_CYCLES ?= 10
+SOAK_BATCHES ?= 10
+TEARDOWN_REPEATS ?= 25
+TCP_ROUNDTRIPS ?= 50
+
+.PHONY: soak-transport profile-transport test-transport-teardown test-transport-tcp-repeat test-sanitize
+soak-transport: build-transport-tests
+	"$(TRANSPORT_TEST)" --soak $(SOAK_CYCLES) $(SOAK_BATCHES)
+
+profile-transport: build-transport-tests
+	"$(TRANSPORT_TEST)" --profile
+
+test-transport-teardown: build-transport-tests
+	@set -e; status=0; for workers in $(TRANSPORT_WORKERS); do \
+	  for mode in --scheduler-only --upstream-scheduler-only; do \
+	    IDRIS2_ASYNC_THREADS=$$workers sh nghttp2-transport/test/repeat.sh "$(TRANSPORT_TEST)" $(TEARDOWN_REPEATS) $$mode || status=1; \
+	  done; \
+	done; exit $$status
+
+test-transport-tcp-repeat: build-transport-tests
+	@set -e; for workers in $(TRANSPORT_WORKERS); do \
+	  IDRIS2_ASYNC_THREADS=$$workers "$(TRANSPORT_TEST)" --tcp-roundtrips $(TCP_ROUNDTRIPS); \
+	done
+
+test-sanitize:
+	$(MAKE) -C nghttp2/support test-sanitize
+	$(MAKE) -C nghttp2-transport/support test-sanitize

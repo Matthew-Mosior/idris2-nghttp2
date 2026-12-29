@@ -323,6 +323,11 @@ make test-nghttp2-transport
 make test-transport-matrix
 make test-transport-interop
 make benchmark-transport
+make profile-transport
+make soak-transport
+make test-transport-teardown
+make test-transport-tcp-repeat
+make test-sanitize
 ```
 
 See [transport validation](docs/transport-validation.md) for setup, test

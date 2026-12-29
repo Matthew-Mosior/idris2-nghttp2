@@ -26,6 +26,10 @@ int main(void) {
     assert(idris_http2_send(sockets[0], out, 3, 3) == 3);
     assert(idris_http2_recv(sockets[1], in) == 3);
     assert(memcmp(in, "h2!", 3) == 0);
+    assert(idris_http2_shutdown_write(sockets[0]) == 0);
+    assert(idris_http2_recv(sockets[1], in) == 0);
+    assert(idris_http2_send(sockets[1], out, 3, 3) == 3);
+    assert(idris_http2_recv(sockets[0], in) == 3);
     assert(close(sockets[1]) == 0);
     assert(idris_http2_recv(sockets[0], in) == 0);
     /* This must report a socket error, not terminate the process with SIGPIPE. */
