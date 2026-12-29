@@ -140,7 +140,7 @@ replaceSlot x (y :: ys) =
 ||| Count retained bytes using the owned payload, not untrusted metadata.
 |||
 payloadSize : OwnedEvent -> Nat
-payloadSize ev = length ev.first + length ev.second
+payloadSize ev = OwnedEvent.firstSize ev + OwnedEvent.secondSize ev
 
 ||| Identify the terminal native stream notification.
 |||
@@ -475,7 +475,7 @@ data ManagedDispatcher : Role -> Type where
 |||
 dataSize : OwnedEvent -> Bits64
 dataSize ev = case ev.metadata.kind of
-  DataChunk => cast (length ev.first)
+  DataChunk => cast (OwnedEvent.firstSize ev)
   _ => 0
 
 ||| Credit from queued DATA, excluding any event leased to a handler.

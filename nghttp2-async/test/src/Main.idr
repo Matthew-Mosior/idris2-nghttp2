@@ -1,5 +1,6 @@
 module Main
 
+import Data.ByteString as BS
 import Data.Linear.Deferred
 import Data.Linear.ELift1
 import Data.Linear.Ref1
@@ -401,7 +402,7 @@ muxServer transport =
     readRequest d stopped
     readCanceled d stopped
     command c (Respond b [header ":status" "200"] StreamingBody)
-    command c (WriteData b [4,5,6] EndStream)
+    command c (WriteDataBytes b (BS.pack [4,5,6]) EndStream)
     flush c
     command c (Respond a [header ":status" "200"] StreamingBody)
     command c (WriteData a [1,2,3] EndStream)
@@ -524,7 +525,12 @@ managedResponse d sid bytes = do
   next <- withStreamEvent d sid $ \event => case event of
     Nothing => pure Nothing
     Just ev => case ev.metadata.kind of
-      DataChunk => pure (Just (bytes ++ ev.first))
+      DataChunk => do
+        case ev of
+          MkOwnedBytesEvent _ _ _ => pure ()
+          MkOwnedEvent _ _ _ => throw InvalidState
+        ensure (BS.length ev.firstBytes == OwnedEvent.firstSize ev && BS.unpack ev.firstBytes == ev.first)
+        pure (Just (bytes ++ ev.first))
       StreamEnded => do
         ensure (ev.metadata.code == 0)
         pure (Just bytes)
@@ -1482,10 +1488,19 @@ backpressureClient allowFirst transport = do
     awaitOnce window
     first <- openManagedStream c d sharedHeaders StreamingBody
     second <- openManagedStream c d sharedHeaders StreamingBody
-    writeDataAsync c first (Data.List.replicate 16 1) MoreData
+    empty <- attempt (the (TestAsync ()) (writeDataBytesAsync c first BS.empty MoreData))
+    case empty of
+      Left (Here InvalidArgument) => pure ()
+      _ => throw InvalidState
+    oversized <- attempt (the (TestAsync ())
+      (writeDataBytesAsync c first (BS.replicate 16385 0) MoreData))
+    case oversized of
+      Left (Here ResourceLimit) => pure ()
+      _ => throw InvalidState
+    writeDataBytesAsync c first (BS.replicate 16 1) MoreData
     let blocked : TestAsync () = do
           lift1 (putOnce1 entered ())
-          writeDataAsync c first [99] MoreData
+          writeDataBytesAsync c first (BS.singleton 99) MoreData
           lift1 (putOnce1 committed ())
     bracket (start blocked)
       (\f => do
@@ -1545,7 +1560,7 @@ pooledWriteChecks = do
       awaitOnce ready
       awaitPooledBodyWritable stream
       writePooledData stream (Data.List.replicate 16 1) MoreData
-      writePooledData stream [2,3] MoreData
+      writePooledDataBytes stream (BS.take 2 (BS.drop 1 (BS.pack [99,2,3,98]))) MoreData
       finishPooledBody stream BeforeTrailers
       sendPooledTrailers stream [header "x-end" "yes"]
       bytes <- sharedResponse stream []
@@ -1572,7 +1587,7 @@ connectionWindowSink received count full ended ev t =
       let () # t := putOnce1 received ev.metadata.stream t in Right () # t
     (DataChunk, _) =>
       let nbytes # t := casupdate1 count (\n =>
-                let next = n + length ev.first in (next, next)) t
+                let next = n + OwnedEvent.firstSize ev in (next, next)) t
        in if nbytes == 65535
             then let () # t := putDeferred1 full () t in Right () # t
             else Right () # t
@@ -1617,11 +1632,11 @@ connectionWindowClient full allow transport = do
   withDriver Client transport (largeWindowSink ready ended) $ \c => do
     awaitOnce ready
     sid <- command c (OpenRequest sharedHeaders StreamingBody)
-    let chunk = Data.List.replicate 16384 (the Bits8 1)
-    writeDataAsync c sid chunk MoreData
-    writeDataAsync c sid chunk MoreData
-    writeDataAsync c sid chunk MoreData
-    writeDataAsync c sid chunk MoreData
+    let chunk = BS.replicate 16384 (the Bits8 1)
+    writeDataBytesAsync c sid chunk MoreData
+    writeDataBytesAsync c sid chunk MoreData
+    writeDataBytesAsync c sid chunk MoreData
+    writeDataBytesAsync c sid chunk MoreData
     let fifth : TestAsync () = do
           lift1 (putOnce1 started ())
           writeDataAsync c sid [2] EndStream

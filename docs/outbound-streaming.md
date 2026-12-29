@@ -8,7 +8,8 @@ or flush a connection between writes.
 
 | Operation | Purpose |
 | --- | --- |
-| `writeDataAsync` | Stage up to 16384 bytes, waiting for a free native DATA slot |
+| `writeDataAsync` | Compatibility list input, waiting for a free native DATA slot |
+| `writeDataBytesAsync` | Stage an immutable ByteString or slice directly |
 | `finishBodyAsync` | Stage EOF after the previous fragment can advance |
 | `submitTrailersAsync` | Wait for EOF-before-trailers, then submit headers |
 | `awaitBodyWritable` | Observe readiness without polling |
@@ -19,8 +20,8 @@ or flush a connection between writes.
 import Network.HTTP2
 
 -- A StreamingBody request or response already owns an outbound provider.
-writeDataAsync connection sid firstChunk MoreData
-writeDataAsync connection sid secondChunk MoreData
+writeDataBytesAsync connection sid firstChunk MoreData
+writeDataBytesAsync connection sid secondChunk MoreData
 finishBodyAsync connection sid BeforeTrailers
 submitTrailersAsync connection sid [header "x-status" "ok"]
 ```
@@ -39,8 +40,8 @@ await capacity automatically:
 
 ```idris
 withPooledStream pool headers StreamingBody $ \stream => do
-  writePooledData stream firstChunk MoreData
-  writePooledData stream secondChunk MoreData
+  writePooledDataBytes stream firstChunk MoreData
+  writePooledDataBytes stream secondChunk MoreData
   finishPooledBody stream EndStream
   handleResponse stream
 ```
@@ -76,11 +77,14 @@ operations for the same stream produce `OutboundWriteInProgress`.
 Exhausting the pending scheduler produces `OutboundQueueFull`.
 
 These are library-owned queue limits. Application code is still responsible
-for bounding its own producer tasks, source buffers and payload lists.
+for bounding its own producer tasks, source buffers and payloads.
 Header submissions retain the existing header count and size limits.
 
-The native owner checks readiness before copying an admitted payload into
-scratch storage. It scans waiting operations in arrival order, skipping
+The native owner checks readiness before copying an admitted ByteString
+slice directly into the native provider slot. No command scratch or list
+conversion is needed for ByteString input. A retained slice can keep a
+larger application backing buffer alive, so producers should bound those
+buffers independently. It scans waiting operations in arrival order, skipping
 blocked streams. Thus an exhausted stream window does not prevent another
 writable stream from staging DATA. Wire-level DATA scheduling and enforcement
 of both the stream and connection flow-control windows remain nghttp2's

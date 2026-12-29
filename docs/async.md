@@ -56,7 +56,6 @@ Resources per connection:
 | Reader buffer | 16 KiB |
 | Writer buffer | 16 KiB |
 | Command scratch buffer | 16 KiB |
-| Event scratch buffer | 64 KiB |
 | Shared inbox | 16 messages |
 | Reader release queue | 1 token |
 | Writer handoff queue | 1 fragment |
@@ -126,9 +125,12 @@ draining and graceful shutdown are not implemented in this layer.
 
 ## Events
 
-OwnedEvent contains the native event metadata and two immutable byte
-lists. Every byte is copied before the native queue head is discarded.
-No foreign pointer is exposed to the sink.
+OwnedEvent contains the native event metadata and two immutable ByteStrings.
+The driver copies a native event directly into fresh managed buffers before
+discarding the queue head. No foreign pointer or mutable buffer escapes.
+Use `ev.firstBytes` and `ev.secondBytes` for allocation-free access to
+native event payloads, and `OwnedEvent.firstSize` and `OwnedEvent.secondSize`
+for byte counts.
 
 An EventSink is a synchronous F1 callback. It must return promptly and
 must not wait on the driver, perform blocking I/O, or grow unbounded
@@ -141,10 +143,19 @@ dispatch implementation itself. The sink must track stream lifecycle and
 return DATA credit explicitly through Consume or ConsumeConnection.
 Discarding native events does not grant flow-control credit.
 
-Immutable byte lists are an interim representation for copied events
-and command payloads. Reader and writer buffers are reused directly.
-A compact immutable bytestring adapter can replace the list boundary
-after the dependency API is verified.
+Legacy `ev.first` and `ev.second` accessors still return lists, unpacking
+the ByteString on demand. The original `MkOwnedEvent` constructor remains
+available to synthesize test events. Driver-generated events use
+`MkOwnedBytesEvent`, so code pattern matching on only the legacy
+constructor must migrate to the projections or handle both constructors.
+Record update syntax on OwnedEvent is no longer supported.
+
+The reader and writer reuse fixed wire buffers. Native event storage is
+released immediately after copying, and the previously allocated 64 KiB
+event scratch buffer is no longer needed. The driver and dispatcher retain
+ByteStrings rather than per-byte linked lists. See
+[ByteString streaming](bytestring-streaming.md) for ownership and copy
+boundaries.
 
 ## Testing
 

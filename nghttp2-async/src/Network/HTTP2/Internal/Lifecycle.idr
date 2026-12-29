@@ -182,7 +182,7 @@ data EventAdmission = Deliver | Suppress (List OwnerAction)
 |||
 discarded : OwnedEvent -> List OwnerAction
 discarded ev = case ev.metadata.kind of
-  DataChunk => [ReturnConnectionCredit (cast (length ev.first))]
+  DataChunk => [ReturnConnectionCredit (cast (OwnedEvent.firstSize ev))]
   _ => []
 
 ||| An existing stream's admission is immutable until native closure.

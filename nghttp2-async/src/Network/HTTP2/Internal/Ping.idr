@@ -1,5 +1,6 @@
 module Network.HTTP2.Internal.Ping
 
+import Data.ByteString as BS
 import Data.Linear.Deferred
 import Data.Linear.Ref1
 import Data.Vect
@@ -122,7 +123,7 @@ observePing (MkPingTracker ref) ev t =
            in case st.pending of
                 Nothing => () # t
                 Just ticket =>
-                  if ev.first == toList ticket.payload
+                  if ev.firstBytes == BS.pack (toList ticket.payload)
                     then putOnce1 ticket.acknowledged () t
                     else () # t
     _ => () # t

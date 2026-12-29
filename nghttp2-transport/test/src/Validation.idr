@@ -1,6 +1,7 @@
 module Validation
 
 import Crypto.OpenSSL
+import Data.ByteString as BS
 import Data.Linear.Deferred
 import Data.Linear.Ref1
 import Data.List
@@ -14,6 +15,7 @@ import Network.HTTP2.Transports
 import System.Clock
 import System.Directory
 import System.File
+import System.FFI
 
 %default covering
 
@@ -84,12 +86,12 @@ echoBody stream = do
   (bytes, ended) <- withServerStreamEvent stream $ \case
     Nothing => throw InvalidState
     Just ev => case (ev.metadata.kind, ev.metadata.frame) of
-      (DataChunk, _) => pure (ev.first, False)
-      (FrameReceived, DataFrame) => pure ([], ev.metadata.flags `mod` 2 == 1)
-      (FrameReceived, HeadersFrame) => pure ([], ev.metadata.flags `mod` 2 == 1)
+      (DataChunk, _) => pure (ev.firstBytes, False)
+      (FrameReceived, DataFrame) => pure (BS.empty, ev.metadata.flags `mod` 2 == 1)
+      (FrameReceived, HeadersFrame) => pure (BS.empty, ev.metadata.flags `mod` 2 == 1)
       (StreamEnded, _) => throw InvalidState
-      _ => pure ([], False)
-  if null bytes then pure () else writeServerData stream bytes MoreData
+      _ => pure (BS.empty, False)
+  if BS.null bytes then pure () else writeServerDataBytes stream bytes MoreData
   if ended then pure () else echoBody stream
 
 ||| Respond before the full request arrives, then echo and send a trailer.
@@ -117,11 +119,11 @@ fragmentSize = 4096
 ||| Write a patterned body in bounded fragments, with an explicit end marker.
 |||
 sendBody : PooledStream Poll [NGHTTP2Error, HTTP2Error, TransportError, OpenSSLError, Errno]
-         -> Bits8 -> Nat -> ValidationAsync ()
-sendBody stream marker Z = finishPooledBody stream EndStream
-sendBody stream marker (S k) = do
-  writePooledData stream (Data.List.replicate fragmentSize marker) MoreData
-  sendBody stream marker k
+         -> ByteString -> Nat -> ValidationAsync ()
+sendBody stream bytes Z = finishPooledBody stream EndStream
+sendBody stream bytes (S k) = do
+  writePooledDataBytes stream bytes MoreData
+  sendBody stream bytes k
 
 ||| Check every received byte, HTTP status, trailer and native stream closure.
 ||| Keep only a byte count rather than retaining an entire response.
@@ -133,11 +135,11 @@ receiveBody stream marker expected count status trailer ended = do
     Nothing => pure Nothing
     Just ev => case ev.metadata.kind of
       DataChunk => do
-        require "echo bytes" (all (== marker) ev.first && count + length ev.first <= expected)
-        pure (Just (count + length ev.first, status, trailer, ended))
+        require "echo bytes" (BS.all (== marker) ev.firstBytes && count + BS.length ev.firstBytes <= expected)
+        pure (Just (count + BS.length ev.firstBytes, status, trailer, ended))
       HeaderField => pure (Just (count,
-        status || (ev.first == [58,115,116,97,116,117,115] && ev.second == [50,48,48]),
-        trailer || (ev.first == [120,45,101,110,100] && ev.second == [121,101,115]), ended))
+        status || (ev.firstBytes == BS.pack [58,115,116,97,116,117,115] && ev.secondBytes == BS.pack [50,48,48]),
+        trailer || (ev.firstBytes == BS.pack [120,45,101,110,100] && ev.secondBytes == BS.pack [121,101,115]), ended))
       StreamEnded => do
         require "successful native stream closure" (ev.metadata.code == 0)
         pure (Just (count, status, trailer, True))
@@ -164,7 +166,7 @@ echoRequest pool scheme chunks barrier marker = do
   before <- liftIO (clockTime Monotonic)
   withPooledStream pool (echoHeaders scheme) StreamingBody $ \stream => do
     barrier
-    result <- parseq [sendBody stream marker chunks,
+    result <- parseq [sendBody stream (BS.drop 1 (BS.cons 0 (BS.replicate fragmentSize marker))) chunks,
                       receiveBody stream marker (chunks * fragmentSize) 0 False False False]
     case result of
       Nothing => throw WorkerStopped
@@ -214,11 +216,22 @@ cancelThenReuse pool scheme = do
         Error err => fail err
         Canceled => throw WorkerStopped) cancel) cancel
 
+||| Read cumulative managed heap allocation from the Chez runtime.
+|||
+%foreign "scheme,chez:(lambda () (sstats-bytes (statistics)))"
+prim__allocatedBytes : PrimIO Integer
+
+||| Read the cumulative number of garbage collections from Chez.
+|||
+%foreign "scheme,chez:(lambda () (sstats-gc-count (statistics)))"
+prim__collections : PrimIO Integer
+
 ||| Print measured aggregate application payload throughput and latency.
 ||| No timing threshold is used for correctness.
 |||
-report : String -> Nat -> Nat -> Integer -> List Integer -> ValidationAsync ()
-report scheme streams chunks elapsed times = do
+report : String -> Nat -> Nat -> Integer -> Integer -> Integer
+      -> List Integer -> ValidationAsync ()
+report scheme streams chunks elapsed allocated collections times = do
   let bytes : Integer = cast (2 * streams * chunks * fragmentSize)
       rate : Integer = bytes * 1000000000 `div` max 1 elapsed
       ordered = sort times
@@ -227,7 +240,8 @@ report scheme streams chunks elapsed times = do
   liftIO (putStrLn ("BENCH " ++ scheme ++ " streams=" ++ show streams ++
     " duplex_bytes=" ++ show bytes ++ " elapsed_ns=" ++ show elapsed ++
     " bytes_per_second=" ++ show rate ++ " p50_ns=" ++ show p50 ++
-    " p95_ns=" ++ show p95))
+    " p95_ns=" ++ show p95 ++ " managed_allocated_bytes=" ++ show allocated ++
+    " gc_cycles=" ++ show collections))
 
 ||| Count the descriptors of this process without scanning unrelated processes.
 |||
@@ -256,11 +270,21 @@ stressBatches scheme benchmark rounds client serverFactory = do
         withMultiplexedPool 1 counted defaultDispatchLimits discard $ \pool => do
           let chunks : Nat = if benchmark then 64 else 20
           let markers : List Bits8 = [11,22,33,44,55,66,77,88]
+          allocatedBefore <- the (ValidationAsync Integer)
+            (if benchmark then liftIO (primIO prim__allocatedBytes) else pure 0)
+          gcBefore <- the (ValidationAsync Integer)
+            (if benchmark then liftIO (primIO prim__collections) else pure 0)
           before <- liftIO (clockTime Monotonic)
           times <- map concat (traverse (\_ => batch pool scheme chunks markers) (Data.List.replicate rounds ()))
           after <- liftIO (clockTime Monotonic)
-          if benchmark then report scheme (length markers) chunks
-                              (toNano (timeDifference after before)) times else pure ()
+          if benchmark
+            then do
+              allocatedAfter <- liftIO (primIO prim__allocatedBytes)
+              gcAfter <- liftIO (primIO prim__collections)
+              report scheme (length markers * rounds) chunks
+                (toNano (timeDifference after before)) (allocatedAfter - allocatedBefore)
+                (gcAfter - gcBefore) times
+            else pure ()
           cancelThenReuse pool scheme
           require "single physical connection including cancellation and reuse" (!(lift1 (read1 opened)) == 1)
         shutdownServer server

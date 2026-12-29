@@ -1,5 +1,6 @@
 module Network.HTTP2.Pool
 
+import Data.ByteString as BS
 import Data.Linear.Deferred
 import Data.Linear.Ref1
 import Data.Nat
@@ -413,6 +414,14 @@ writePooledData : Has HTTP2Error es => Has NGHTTP2Error es
                => PooledStream e es -> List Bits8 -> DataEnd -> Async e es ()
 writePooledData (MkPooledStream c _ sid) bytes end =
   writeDataAsync c sid bytes end
+
+||| Write immutable DATA with asynchronous backpressure and no list conversion.
+|||
+export
+writePooledDataBytes : Has HTTP2Error es => Has NGHTTP2Error es
+                    => PooledStream e es -> ByteString -> DataEnd -> Async e es ()
+writePooledDataBytes (MkPooledStream c _ sid) bytes end =
+  writeDataBytesAsync c sid bytes end
 
 ||| Finish the request body after previously accepted DATA can advance.
 |||

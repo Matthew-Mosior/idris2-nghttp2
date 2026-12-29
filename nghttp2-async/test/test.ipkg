@@ -2,6 +2,7 @@ package nghttp2-async-test
 
 sourcedir  = "src"
 depends    = base
+           , bytestring
            , nghttp2
            , nghttp2-async
            , async

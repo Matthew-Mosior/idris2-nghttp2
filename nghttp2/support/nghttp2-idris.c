@@ -600,6 +600,17 @@ int32_t idris_h2_write_data(idris_h2_session *s, int32_t stream,
     return 0;
 }
 
+/* Copy from a managed buffer slice without retaining its address. */
+int32_t idris_h2_write_data_slice(idris_h2_session *s, int32_t stream,
+                                 const uint8_t *data, uint64_t capacity,
+                                 uint64_t offset, uint64_t n, int32_t end)
+{
+    if (capacity > SIZE_MAX || offset > capacity || n > capacity - offset ||
+        (!data && n)) return IDRIS_H2_INVALID;
+    return idris_h2_write_data(s, stream,
+                              n ? data + (size_t)offset : NULL, n, end);
+}
+
 /* Distinguish temporary backpressure from irreversible body termination. */
 int32_t idris_h2_body_state(idris_h2_session *s, int32_t stream)
 {

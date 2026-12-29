@@ -1,6 +1,7 @@
 module Network.HTTP2.Internal.Outbound
 
 import Data.C.Array
+import Data.ByteString as BS
 import Data.Linear.Deferred
 import Data.Linear.Ref1
 import Network.HTTP2.Command
@@ -14,7 +15,7 @@ import System.NGHTTP2.Session
 |||
 public export
 data WriteOperation
-  = StageData StreamId (List Bits8) DataEnd
+  = StageData StreamId ByteString DataEnd
   | StageTrailers StreamId (List Header)
   | WaitBody StreamId
   | WaitTrailers StreamId
@@ -27,14 +28,20 @@ operationStream (StageTrailers sid _) = sid
 operationStream (WaitBody sid) = sid
 operationStream (WaitTrailers sid) = sid
 
+||| An empty DATA operation is permitted only when it ends the body.
+|||
+endFlagInvalid : DataEnd -> Bool
+endFlagInvalid MoreData = True
+endFlagInvalid _ = False
+
 ||| Validate payload budgets before retaining an operation in the scheduler.
 |||
 export
 validateWrite : WriteOperation -> Either NGHTTP2Error ()
-validateWrite (StageData sid [] MoreData) = Left InvalidArgument
 validateWrite (StageData sid bytes end) =
   if sid.streamId <= 0 then Left InvalidArgument
-  else if length bytes > 16384 then Left ResourceLimit else Right ()
+  else if BS.length bytes > 16384 then Left ResourceLimit
+  else if BS.null bytes && endFlagInvalid end then Left InvalidArgument else Right ()
 validateWrite (StageTrailers sid hs) =
   if sid.streamId <= 0 then Left InvalidArgument
   else if admissible (the (Command Client ()) (Trailers sid hs))
@@ -152,7 +159,7 @@ bodyAdmission _ _ = Left InvalidState
 |||
 executeWrite : Session role -> WireBuffer -> WriteOperation
             -> F1 World (Either NGHTTP2Error ())
-executeWrite s buf (StageData sid bytes end) t = execute s buf (WriteData sid bytes end) t
+executeWrite s buf (StageData sid bytes end) t = execute s buf (WriteDataBytes sid bytes end) t
 executeWrite s buf (StageTrailers sid hs) t = execute s buf (Trailers sid hs) t
 executeWrite _ _ (WaitBody _) t = Right () # t
 executeWrite _ _ (WaitTrailers _) t = Right () # t

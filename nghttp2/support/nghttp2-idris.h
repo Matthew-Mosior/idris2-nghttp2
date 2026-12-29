@@ -63,6 +63,9 @@ int32_t idris_h2_response(idris_h2_session *s, int32_t stream, int32_t body);
 int32_t idris_h2_trailers(idris_h2_session *s, int32_t stream);
 int32_t idris_h2_write_data(idris_h2_session *s, int32_t stream,
                            const uint8_t *data, uint64_t n, int32_t end);
+int32_t idris_h2_write_data_slice(idris_h2_session *s, int32_t stream,
+                                 const uint8_t *data, uint64_t capacity,
+                                 uint64_t offset, uint64_t n, int32_t end);
 int32_t idris_h2_body_state(idris_h2_session *s, int32_t stream);
 int32_t idris_h2_body_ready(idris_h2_session *s, int32_t stream);
 int32_t idris_h2_trailers_ready(idris_h2_session *s, int32_t stream);

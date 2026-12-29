@@ -22,15 +22,17 @@ connection and its managed dispatcher paired. As before, supervise all
 application stream tasks inside the driver callback.
 
 ```idris
+import Data.ByteString
+
 readOne : Has HTTP2Error es => ManagedDispatcher role -> StreamId
-       -> (List Bits8 -> Async e es ()) -> Async e es Bool
+       -> (ByteString -> Async e es ()) -> Async e es Bool
 readOne dispatcher sid consumeBytes =
   withStreamEvent dispatcher sid $ \event =>
     case event of
       Nothing => pure False
       Just ev => case ev.metadata.kind of
         DataChunk => do
-          consumeBytes ev.first
+          consumeBytes ev.firstBytes
           pure True
         _ => pure True
 ```

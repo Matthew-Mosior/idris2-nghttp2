@@ -1,6 +1,7 @@
 module Network.HTTP2.Connection
 
 import Data.C.Array
+import Data.ByteString as BS
 import Data.Linear.Deferred
 import Data.Linear.ELift1
 import Data.Linear.Ref1
@@ -217,20 +218,17 @@ trackedSink life tracker sink ev t =
               let () # t := observeClosure life ev t
                in Right actions # t
 
-||| Copy a single native event slice before releasing the queue head.
+||| Copy a native event directly into independently owned managed bytes.
 |||
-copyPart : {scratchSize : Nat} -> Has NGHTTP2Error es
-        => Has HTTP2Error es
-        => Session role -> CArrayS World scratchSize Bits8 -> EventPart
-        -> Bits32 -> Async e es (List Bits8)
-copyPart s buf part expected =
-  if expected == 0
-    then pure []
-    else do
-      n <- nghttp2 (copyEvent s part buf)
-      if n /= cast expected
-        then throw EventCopyMismatch
-        else eliftEither (readSlice buf 0 (cast n))
+copyPart : Has NGHTTP2Error es => Has HTTP2Error es
+        => Session role -> EventPart -> Bits32 -> Async e es ByteString
+copyPart s part expected =
+  if expected == 0 then pure BS.empty
+  else do
+    bytes <- nghttp2 (copyEventBytes s part)
+    if BS.length bytes /= cast expected
+      then throw EventCopyMismatch
+      else pure bytes
 
 ||| Execute a bounded sink action on the native owner.
 |||
@@ -252,30 +250,30 @@ runOwnerActions s (action :: rest) = do
 ||| Drain copied native events without awaiting any application queue.
 ||| The synchronous sink can route them into separately bounded storage.
 |||
-drain : {scratchSize : Nat} -> Has NGHTTP2Error es
+drain : Has NGHTTP2Error es
      => Has HTTP2Error es
-     => Session role -> CArrayS World scratchSize Bits8 -> ActionSink
+     => Session role -> ActionSink
      -> Async e es ()
-drain s buf sink = do
+drain s sink = do
   next <- nghttp2 (peekEvent s)
   case next of
     Nothing => pure ()
     Just ev => do
-      a <- copyPart s buf FirstPart ev.firstLength
-      b <- copyPart s buf SecondPart ev.secondLength
+      a <- copyPart s FirstPart ev.firstLength
+      b <- copyPart s SecondPart ev.secondLength
       nghttp2 (discardEvent s)
-      actions <- eliftEither (sink (MkOwnedEvent ev a b))
+      actions <- eliftEither (sink (MkOwnedBytesEvent ev a b))
       runOwnerActions s actions
-      drain s buf sink
+      drain s sink
 
 ||| Consume a reader fragment, compacting any unconsumed suffix.
 ||| Zero progress on nonempty input cannot be retried indefinitely.
 |||
-feed : {scratchSize : Nat} -> Has NGHTTP2Error es
+feed : Has NGHTTP2Error es
     => Has HTTP2Error es
-    => Session role -> WireBuffer -> CArrayS World scratchSize Bits8
+    => Session role -> WireBuffer
     -> ActionSink -> Bits64 -> Async e es ()
-feed s buf scratch sink n =
+feed s buf sink n =
   if n == 0
     then pure ()
     else do
@@ -283,12 +281,12 @@ feed s buf scratch sink n =
       if used == 0 || used > n
         then throw (InvalidReceiveCount used n)
         else do
-          drain s scratch sink
+          drain s sink
           if used == n
             then pure ()
             else do
               eliftEither (compact buf (cast used) (cast (n - used)))
-              feed s buf scratch sink (n - used)
+              feed s buf sink (n - used)
 
 ||| Read one fragment, publish it, then await buffer ownership again.
 ||| A blocked write does not prevent this worker from reading.
@@ -355,17 +353,17 @@ record Channels (role : Role) (e : Type) (es : List Type) where
 ||| Produce at most one output fragment if the writer owns no prefix.
 ||| Never await an application queue or another transport operation here.
 |||
-offer : {scratchSize : Nat} -> Has NGHTTP2Error es
+offer : Has NGHTTP2Error es
      => Has HTTP2Error es
-     => Session role -> WireBuffer -> CArrayS World scratchSize Bits8
+     => Session role -> WireBuffer
      -> ActionSink -> Channels role e es -> OwnerState
      -> Async e es OwnerState
-offer s wire scratch sink channels state =
+offer s wire sink channels state =
   if state.busy
     then pure state
     else do
       n <- nghttp2 (send s wire 16384)
-      drain s scratch sink
+      drain s sink
       if n == 0
         then do
           case state.pending of
@@ -439,19 +437,19 @@ startDrain s life reason t =
 ||| Apply one inbox message and return the new owner state.
 ||| Command completions do not suspend the owner.
 |||
-handleMessage : {scratchSize : Nat} -> Has NGHTTP2Error es
+handleMessage : Has NGHTTP2Error es
       => Has HTTP2Error es
       => Session role -> WireBuffer -> WireBuffer
-      -> CArrayS World scratchSize Bits8 -> ActionSink
+      -> ActionSink
       -> Channels role e es -> OwnerState -> Message role
       -> Async e es OwnerState
-handleMessage s input cmdBuf scratch sink channels state (Input n) = do
-  feed s input scratch sink n
+handleMessage s input cmdBuf sink channels state (Input n) = do
+  feed s input sink n
   channels.releaseRead
   pure state
-handleMessage s input cmdBuf scratch sink channels state Written =
+handleMessage s input cmdBuf sink channels state Written =
   pure (MkOwnerState False state.pending state.writes)
-handleMessage s input cmdBuf scratch sink channels state EndOfInput = do
+handleMessage s input cmdBuf sink channels state EndOfInput = do
   status <- lift1 (lifecycleStatus channels.lifecycle)
   case status.phase of
     DrainingStreams =>
@@ -461,20 +459,20 @@ handleMessage s input cmdBuf scratch sink channels state EndOfInput = do
           pure state
         else throw PeerEOF
     _ => throw PeerEOF
-handleMessage s input cmdBuf scratch sink channels state (Invoke cmd reply) = do
+handleMessage s input cmdBuf sink channels state (Invoke cmd reply) = do
   rc <- lift1 (executeTracked s cmdBuf channels.lifecycle cmd)
-  drain s scratch sink
+  drain s sink
   lift1 (putOnce1 reply rc)
   pure state
-handleMessage s input cmdBuf scratch sink channels state (ScheduleWrite ticket) = do
+handleMessage s input cmdBuf sink channels state (ScheduleWrite ticket) = do
   queued <- lift1 (admitWrite state.writes ticket)
   pure (MkOwnerState state.busy state.pending queued)
-handleMessage s input cmdBuf scratch sink channels state (StartDrain reason reply) = do
+handleMessage s input cmdBuf sink channels state (StartDrain reason reply) = do
   rc <- lift1 (startDrain s channels.lifecycle reason)
-  drain s scratch sink
+  drain s sink
   lift1 (putOnce1 reply rc)
   pure state
-handleMessage s input cmdBuf scratch sink channels state (Flush reply) =
+handleMessage s input cmdBuf sink channels state (Flush reply) =
   case state.pending of
     Nothing => pure (MkOwnerState state.busy (Just reply) state.writes)
     Just _ => do
@@ -486,23 +484,23 @@ handleMessage s input cmdBuf scratch sink channels state (Flush reply) =
 ||| Retry without reading only after staging new output on an idle writer.
 ||| A blocked producer never makes the owner spin.
 |||
-ownerLoop : {scratchSize : Nat} -> Has NGHTTP2Error es
+ownerLoop : Has NGHTTP2Error es
          => Has HTTP2Error es
          => Session role -> WireBuffer -> WireBuffer -> WireBuffer
-         -> CArrayS World scratchSize Bits8 -> ActionSink -> Channels role e es
+         -> ActionSink -> Channels role e es
          -> OwnerState -> Async e es ()
-ownerLoop s input output cmdBuf scratch sink channels state = do
-  ready <- offer s output scratch sink channels state
+ownerLoop s input output cmdBuf sink channels state = do
+  ready <- offer s output sink channels state
   (waiting, progressed) <- lift1 (serviceWrites s cmdBuf ready.writes)
   let scheduled : OwnerState
       scheduled = MkOwnerState ready.busy ready.pending waiting
-  if progressed then drain s scratch sink else pure ()
+  if progressed then drain s sink else pure ()
   if progressed && not scheduled.busy
-    then ownerLoop s input output cmdBuf scratch sink channels scheduled
+    then ownerLoop s input output cmdBuf sink channels scheduled
     else do
       msg <- channels.next
-      next <- handleMessage s input cmdBuf scratch sink channels scheduled msg
-      ownerLoop s input output cmdBuf scratch sink channels next
+      next <- handleMessage s input cmdBuf sink channels scheduled msg
+      ownerLoop s input output cmdBuf sink channels next
 
 ||| Recover the application outcome and propagate its typed errors.
 |||
@@ -601,7 +599,18 @@ export
 writeDataAsync : Has HTTP2Error es => Has NGHTTP2Error es
               => Connection role e es -> StreamId -> List Bits8
               -> DataEnd -> Async e es ()
-writeDataAsync c sid bytes end = scheduleWrite c (StageData sid bytes end)
+writeDataAsync c sid bytes end =
+  if Prelude.List.length bytes > 16384 then throw ResourceLimit
+  else scheduleWrite c (StageData sid (BS.pack bytes) end)
+
+||| Stage immutable DATA directly, including a nonzero-offset ByteString view.
+||| The same cancellation and backpressure rules as writeDataAsync apply.
+|||
+export
+writeDataBytesAsync : Has HTTP2Error es => Has NGHTTP2Error es
+                   => Connection role e es -> StreamId -> ByteString
+                   -> DataEnd -> Async e es ()
+writeDataBytesAsync c sid bytes end = scheduleWrite c (StageData sid bytes end)
 
 ||| End a body asynchronously, preserving the order of already accepted DATA.
 ||| MoreData is invalid for an empty write.
@@ -609,7 +618,7 @@ writeDataAsync c sid bytes end = scheduleWrite c (StageData sid bytes end)
 export
 finishBodyAsync : Has HTTP2Error es => Has NGHTTP2Error es
                 => Connection role e es -> StreamId -> DataEnd -> Async e es ()
-finishBodyAsync c sid end = writeDataAsync c sid [] end
+finishBodyAsync c sid end = writeDataBytesAsync c sid BS.empty end
 
 ||| Submit trailers after the provider has emitted EOF without END_STREAM.
 ||| The caller must already have staged BeforeTrailers.
@@ -707,12 +716,12 @@ probePing c@(MkConnection _ tracker post) timeout = do
 ||| The first worker error terminates the complete structured scope.
 ||| Its completion queue has room for all four child finalizers.
 |||
-supervise : {scratchSize : Nat} -> Has NGHTTP2Error es
+supervise : Has NGHTTP2Error es
          => Has HTTP2Error es
          => Session role -> Transport e es -> WireBuffer -> WireBuffer
-         -> WireBuffer -> CArrayS World scratchSize Bits8 -> ActionSink
+         -> WireBuffer -> ActionSink
          -> (Connection role e es -> Async e es a) -> Async e es a
-supervise s transport input output cmdBuf scratch sink use = do
+supervise s transport input output cmdBuf sink use = do
   inbox <- bqueueOf (Message role) 16
   released <- bqueueOf () 1
   outbound <- bqueueOf Bits64 1
@@ -731,7 +740,7 @@ supervise s transport input output cmdBuf scratch sink use = do
             (writeLoop transport output (dequeue outbound) (enqueue inbox))
             (enqueue done . Right)
       let owner : Async e es () = guaranteeCase
-            (ownerLoop s input output cmdBuf scratch (trackedSink life tracker sink) channels
+            (ownerLoop s input output cmdBuf (trackedSink life tracker sink) channels
                        (MkOwnerState False Nothing []))
             (enqueue done . Right)
       let application : Async e es a = guaranteeCase
@@ -769,8 +778,7 @@ withActionDriver role transport sink use =
     withWireBuffer $ \input =>
       withWireBuffer $ \output =>
         withWireBuffer $ \cmdBuf =>
-          withBuffer 65536 $ \scratch =>
-            supervise s transport input output cmdBuf scratch sink use
+          supervise s transport input output cmdBuf sink use
 
 ||| Adapt the original event sink without requesting any native actions.
 |||

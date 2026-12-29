@@ -1,6 +1,7 @@
 module System.NGHTTP2.Prim
 
 import System.FFI
+import Data.Buffer
 
 %default total
 
@@ -94,6 +95,12 @@ export
 %foreign "C:idris_h2_event_copy, nghttp2-idris"
 prim__eventCopy : AnyPtr -> Int32 -> AnyPtr -> Bits64 -> PrimIO Int32
 
+||| Copy directly into a fresh Idris managed buffer. Raw, unsafe FFI.
+|||
+export
+%foreign "C:idris_h2_event_copy, nghttp2-idris"
+prim__eventCopyBuffer : AnyPtr -> Int32 -> Buffer -> Bits64 -> PrimIO Int32
+
 ||| Release the head event. Raw, unsafe FFI.
 |||
 export
@@ -135,6 +142,13 @@ prim__trailers : AnyPtr -> Int32 -> PrimIO Int32
 export
 %foreign "C:idris_h2_write_data, nghttp2-idris"
 prim__writeData : AnyPtr -> Int32 -> AnyPtr -> Bits64 -> Int32 -> PrimIO Int32
+
+||| Stage a checked managed buffer slice synchronously. Raw, unsafe FFI.
+|||
+export
+%foreign "C:idris_h2_write_data_slice, nghttp2-idris"
+prim__writeDataSlice : AnyPtr -> Int32 -> Buffer -> Bits64 -> Bits64
+                   -> Bits64 -> Int32 -> PrimIO Int32
 
 ||| Inspect the exact outbound provider state. Raw, unsafe FFI.
 |||

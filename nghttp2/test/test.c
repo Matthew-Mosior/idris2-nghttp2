@@ -167,17 +167,26 @@ static void session_checks(void)
     exchange(c, s, &co, &so);
     check(co.responses == 1, "response received");
 
-    uint8_t client_data[16384], server_data[16384];
+    uint8_t client_data[16386], server_data[16384];
     memset(client_data, so.expected, sizeof(client_data));
     memset(server_data, co.expected, sizeof(server_data));
+    client_data[0] = 0;
+    client_data[sizeof(client_data) - 1] = 0;
+    check(idris_h2_write_data_slice(c, live, client_data, sizeof(client_data),
+                                    UINT64_MAX, 1, 0) == IDRIS_H2_INVALID, "slice offset overflow");
+    check(idris_h2_write_data_slice(c, live, client_data, sizeof(client_data),
+                                    sizeof(client_data), 1, 0) == IDRIS_H2_INVALID, "slice capacity");
+    check(idris_h2_write_data_slice(c, live, NULL, 1, 0, 1, 0) == IDRIS_H2_INVALID,
+          "null nonempty slice");
     size_t left = 150000;
     while (left) {
-        size_t n = left > sizeof(client_data) ? sizeof(client_data) : left;
+        size_t n = left > sizeof(server_data) ? sizeof(server_data) : left;
         check(idris_h2_body_ready(c, live) == 1, "client writable");
         check(idris_h2_body_state(c, live) == IDRIS_H2_BODY_WRITABLE,
               "writable provider state");
         check(idris_h2_body_ready(s, live) == 1, "server writable");
-        check(idris_h2_write_data(c, live, client_data, n, 0) == 0, "stage client");
+        check(idris_h2_write_data_slice(c, live, client_data, sizeof(client_data),
+                                        1, n, 0) == 0, "stage client slice");
         check(idris_h2_body_state(c, live) == IDRIS_H2_BODY_BUFFERED,
               "buffered provider state");
         check(idris_h2_write_data(s, live, server_data, n, 0) == 0, "stage server");

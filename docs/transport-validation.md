@@ -93,7 +93,10 @@ IDRIS2_ASYNC_THREADS=4 make benchmark-transport
 Each run transfers 8 streams x 64 fragments x 4096 bytes in each direction
 (4194304 aggregate application payload bytes) separately over TCP and TLS.
 The benchmark prints wall-clock nanoseconds, aggregate application bytes
-per second and nearest-rank p50/p95 stream completion latency. Stream time
+per second, nearest-rank p50/p95 stream completion latency, Chez managed
+bytes allocated and garbage collection count during the measured batch.
+These heap statistics include all workers in the process and are not
+measurements of live retained bytes. Stream time
 includes pool admission and first-connection establishment. The timed
 batch excludes subsequent cancellation and teardown checks. Use repeated
 runs on an idle machine with fixed worker count for comparisons.
@@ -131,8 +134,9 @@ descriptors. Registration uses persistent descriptor buckets instead of
 scanning unrelated registrations. Snapshots combine readiness interest
 within each bucket, preserving identity-specific cancellation. The
 buffer implementation validates full slice bounds before indexing native
-memory directly, avoiding repeated runtime Fin construction. The public
-list-backed DATA representation remains unchanged.
+memory directly, avoiding repeated runtime Fin construction. The duplex
+benchmark now exercises immutable ByteString payloads, including views
+with nonzero offsets, and validates echoed bytes without unpacking them.
 
 The sanitizer targets compile independent native test executables using
 AddressSanitizer and UndefinedBehaviorSanitizer and do not replace the

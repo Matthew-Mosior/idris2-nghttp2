@@ -4,6 +4,8 @@ import public Data.Linear.Ref1
 import Control.Monad.MCancel
 import Data.Linear.ELift1
 import Data.C.Array
+import Data.Buffer
+import Data.ByteString as BS
 import System.FFI
 import System.NGHTTP2.Error
 import System.NGHTTP2.Frame
@@ -153,6 +155,29 @@ copyEvent s part dst t =
                               (unsafeUnwrap dst) (cast n)) t
      in map cast rc # t) t
 
+||| Copy an event slice directly into independently managed immutable bytes.
+||| The native queue head is retained until discardEvent.
+||| No native pointer or mutable managed buffer escapes this operation.
+|||
+export
+copyEventBytes : Session role -> EventPart -> F1 World (Either NGHTTP2Error ByteString)
+copyEventBytes s part = withPtr s $ \p, t =>
+  let k # t := ffi (prim__eventKind p) t
+      n # t := ffi (prim__eventField p (4 + partFlag part)) t
+   in if k == 0 then Left InvalidState # t
+      else if n == 0 then Right BS.empty # t
+      else if n > 65536 then Left ResourceLimit # t
+      else
+        case ffi (toPrim (newBuffer (cast n))) t of
+          Nothing # t => Left AllocationFailed # t
+          Just buf # t =>
+            let rc # t := number (prim__eventCopyBuffer p (partFlag part) buf (cast n)) t
+             in case rc of
+                  Left err => Left err # t
+                  Right actual =>
+                    if actual /= cast n then Left InvalidState # t
+                    else Right (BS.unsafeByteString (cast n) buf) # t
+
 ||| Release the current queue head after copying or discarding its bytes.
 ||| This does not automatically grant DATA flow-control credit.
 |||
@@ -244,6 +269,23 @@ writeData s sid src len end t =
     then Left InvalidArgument # t
     else withPtr s (\p => status
       (prim__writeData p sid.streamId (unsafeUnwrap src) len (endFlag end))) t
+
+||| Stage a ByteString or a view of one directly from its managed buffer.
+||| The shim copies synchronously into its bounded native provider slot.
+||| The managed buffer remains immutable and its address is never retained.
+|||
+export
+writeDataBytes : Session role -> StreamId -> ByteString -> DataEnd
+              -> F1 World (Either NGHTTP2Error ())
+writeDataBytes s sid (BS n (BV backing offset _)) end t =
+  if n > 16384 then Left InvalidArgument # t
+  else
+    let buf = unsafeGetBuffer backing
+        cap # t := ffi (toPrim (rawSize buf)) t
+     in if cap < 0 || offset + n > cast cap then Left InvalidArgument # t
+        else withPtr s (\p => status
+          (prim__writeDataSlice p sid.streamId buf (cast cap) (cast offset)
+            (cast n) (endFlag end))) t
 
 ||| End a body without staging additional bytes.
 ||| MoreData is invalid for an empty write.

@@ -6,6 +6,7 @@ import public System.NGHTTP2.Settings
 import public System.NGHTTP2.Stream
 import System.NGHTTP2.Session
 import Data.C.Array
+import Data.ByteString as BS
 import Data.Vect
 import Data.Linear.Ref1
 import Network.HTTP2.Error
@@ -24,6 +25,7 @@ data Command : Role -> Type -> Type where
   Respond : StreamId -> List Header -> BodyMode -> Command Server ()
   Trailers : StreamId -> List Header -> Command role ()
   WriteData : StreamId -> List Bits8 -> DataEnd -> Command role ()
+  WriteDataBytes : StreamId -> ByteString -> DataEnd -> Command role ()
   FinishBody : StreamId -> DataEnd -> Command role ()
   BodyReady : StreamId -> Command role Bool
   TrailersReady : StreamId -> Command role Bool
@@ -51,7 +53,8 @@ admissible (OpenRequest hs _) = headerBudget hs
 admissible (OpenRequestWithinCapacity hs _) = headerBudget hs
 admissible (Respond _ hs _) = headerBudget hs
 admissible (Trailers _ hs) = headerBudget hs
-admissible (WriteData _ bytes _) = length bytes <= 16384
+admissible (WriteData _ bytes _) = Prelude.List.length bytes <= 16384
+admissible (WriteDataBytes _ bytes _) = BS.length bytes <= 16384
 admissible _ = True
 
 ||| Execute a typed command on a live session with private scratch storage.
@@ -65,12 +68,9 @@ execute s buf (OpenRequestWithinCapacity hs mode) = submitRequest s hs mode
 execute s buf (Respond sid hs mode) = submitResponse s sid hs mode
 execute s buf (Trailers sid hs) = submitTrailers s sid hs
 execute s buf (WriteData sid bytes end) = \t =>
-  if length bytes > 16384 then Left InvalidArgument # t
-  else
-    let copied # t := writeSlice buf 0 bytes t
-     in case copied of
-          Left _ => Left InvalidArgument # t
-          Right () => writeData s sid buf (cast (length bytes)) end t
+  if Prelude.List.length bytes > 16384 then Left InvalidArgument # t
+  else writeDataBytes s sid (BS.pack bytes) end t
+execute s buf (WriteDataBytes sid bytes end) = writeDataBytes s sid bytes end
 execute s buf (FinishBody sid end) = finishBody s sid end
 execute s buf (BodyReady sid) = bodyReady s sid
 execute s buf (TrailersReady sid) = trailersReady s sid

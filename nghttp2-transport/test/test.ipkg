@@ -2,6 +2,7 @@ package nghttp2-transport-test
 
 sourcedir  = "src"
 depends    = base
+           , bytestring
            , nghttp2
            , nghttp2-async
            , nghttp2-transport

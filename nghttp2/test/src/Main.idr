@@ -1,6 +1,7 @@
 module Main
 
 import Data.C.Array
+import Data.ByteString as BS
 import Data.Linear.Ref1
 import System.FFI
 import System
@@ -57,6 +58,52 @@ pump (S fuel) src dst buf t =
                 Left e => Left e # t
                 Right m => if n == m then pump fuel src dst buf t
                            else Left InvalidState # t
+
+||| Retain independently owned DATA across native event retirement.
+|||
+collectData : Nat -> Session role -> List ByteString
+           -> F1 World (Either NGHTTP2Error ByteString)
+collectData Z s acc t = Left ResourceLimit # t
+collectData (S fuel) s acc t =
+  case peekEvent s t of
+    Left err # t => Left err # t
+    Right Nothing # t => Right (BS.fastConcat (reverse acc)) # t
+    Right (Just ev) # t =>
+      case copyEventBytes s FirstPart t of
+        Left err # t => Left err # t
+        Right bytes # t =>
+          case discardEvent s t of
+            Left err # t => Left err # t
+            Right () # t =>
+              let next = case ev.kind of
+                           DataChunk => bytes :: acc
+                           _ => acc
+               in collectData fuel s next t
+
+||| Send a nonzero-offset immutable slice through the native provider.
+|||
+bytesExchange : CArray World 4096 Bits8 -> F1 World (Either NGHTTP2Error ByteString)
+bytesExchange buf =
+  withSession Client $ \client =>
+    withSession Server $ \server, t =>
+      case pump 100 client server buf t of
+        Left err # t => Left err # t
+        Right () # t =>
+          case pump 100 server client buf t of
+            Left err # t => Left err # t
+            Right () # t =>
+              case submitRequest client
+                [header ":method" "POST", header ":scheme" "https",
+                 header ":authority" "localhost", header ":path" "/"] StreamingBody t of
+                Left err # t => Left err # t
+                Right sid # t =>
+                  let bytes = BS.take 4 (BS.drop 1 (BS.pack [99,0,128,255,42,98]))
+                   in case writeDataBytes client sid bytes EndStream t of
+                        Left err # t => Left err # t
+                        Right () # t =>
+                          case pump 100 client server buf t of
+                            Left err # t => Left err # t
+                            Right () # t => collectData 100 server [] t
 
 ||| Send a GET request and verify that the server observes a header block.
 |||
@@ -127,7 +174,11 @@ main = do
   check "test array allocation" (prim__nullAnyPtr p == 0)
   let buf : CArray World 4096 Bits8 = unsafeWrap p
   result <- runIO (exchange buf)
+  received <- runIO (bytesExchange buf)
   runIO (free1 buf)
+  check "ByteString survived its event and session" (case received of
+    Right bytes => bytes == BS.pack [0,128,255,42]
+    Left _ => False)
   case result of
     Left e => do
       putStrLn (show e)

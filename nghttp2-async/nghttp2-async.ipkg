@@ -6,6 +6,7 @@ license    = "BSD-3 Clause"
 brief      = "Asynchronous HTTP/2 session driver"
 sourcedir  = "src"
 depends    = base
+           , bytestring
            , nghttp2
            , async
            , cptr

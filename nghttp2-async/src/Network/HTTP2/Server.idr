@@ -1,5 +1,6 @@
 module Network.HTTP2.Server
 
+import Data.ByteString as BS
 import Data.Bits
 import Data.Maybe
 import Data.Linear.Deferred
@@ -110,6 +111,15 @@ writeServerData : Has HTTP2Error es => Has NGHTTP2Error es
                => ServerStream e es -> List Bits8 -> DataEnd -> Async e es ()
 writeServerData (MkServerStream c _ sid done) bytes end = do
   writeDataAsync c sid bytes end
+  markEnd done end
+
+||| Write immutable DATA with asynchronous backpressure and no list conversion.
+|||
+export
+writeServerDataBytes : Has HTTP2Error es => Has NGHTTP2Error es
+                    => ServerStream e es -> ByteString -> DataEnd -> Async e es ()
+writeServerDataBytes (MkServerStream c _ sid done) bytes end = do
+  writeDataBytesAsync c sid bytes end
   markEnd done end
 
 ||| Finish the response body, optionally allowing a later trailer block.

@@ -142,9 +142,9 @@ and manages transport I/O independently.
 | `System.NGHTTP2.Settings` | `Setting`, `settingCode` |
 | `System.NGHTTP2.Session` | `withSession`, `withSessionM`, `nghttp2` |
 | | `receive`, `send`, `wantRead`, `wantWrite` |
-| | `peekEvent`, `copyEvent`, `discardEvent` |
+| | `peekEvent`, `copyEvent`, `copyEventBytes`, `discardEvent` |
 | | `submitRequest`, `submitResponse`, `submitTrailers` |
-| | `writeData`, `finishBody`, `bodyReady`, `trailersReady`, `outboundState` |
+| | `writeData`, `writeDataBytes`, `finishBody`, `bodyReady`, `trailersReady`, `outboundState` |
 | | `consume`, `consumeConnection`, `submitSetting` |
 | | `resetStream`, `submitPing`, `submitGoAway`, `lastPeerStream` |
 | `System.NGHTTP2.Prim` | Raw, unsafe C FFI |
@@ -233,10 +233,10 @@ flowchart TD
 | --- | --- |
 | `Network.HTTP2.Transport` | `Transport`, `WireBuffer` |
 | `Network.HTTP2.Command` | Role-indexed `Command` |
-| `Network.HTTP2.Event` | `OwnedEvent`, `EventSink` |
+| `Network.HTTP2.Event` | `OwnedEvent`, `EventSink`, `firstBytes`, `secondBytes` |
 | `Network.HTTP2.Error` | `HTTP2Error` |
 | `Network.HTTP2.Connection` | `Connection`, `withDriver`, `command`, `flush` |
-| | `writeDataAsync`, `finishBodyAsync`, `submitTrailersAsync` |
+| | `writeDataAsync`, `writeDataBytesAsync`, `finishBodyAsync`, `submitTrailersAsync` |
 | | `awaitBodyWritable`, `awaitTrailersWritable` |
 
 `withDriver` accepts an already connected, cancellation-aware byte
@@ -309,6 +309,18 @@ readiness waiters on the same socket and identity-specific cancellation.
 
 See [transport integration](docs/transports.md#posix-poller-and-scheduler-selection)
 for ownership, scheduling and scalability details.
+
+## ByteString streaming
+
+DATA and event payloads use immutable ByteStrings from
+[idris2-bytestring](https://github.com/stefan-hoeck/idris2-bytestring).
+The native binding copies directly between the session-owned buffers and
+managed ByteStrings. The async driver, dispatcher, and outbound scheduler
+pass immutable payloads without per-byte lists. The existing list-based
+write functions and payload projections remain available for compatibility.
+
+See [ByteString streaming](docs/bytestring-streaming.md) for the API,
+ownership, migration, bounds, and copy boundaries.
 
 ## Transport validation and benchmarks
 
