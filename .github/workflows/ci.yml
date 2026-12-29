@@ -51,7 +51,22 @@ jobs:
       - name: Build and test Idris2
         shell: bash
         run: |
-          # Approve build hooks only in the disposable CI environment.
-          printf '\n[install]\nsafety-prompt = false\n' >> pack.toml
-          make -C nghttp2 all test
-          make -C async all test
+          # Register the checked-out packages and approve build hooks only in CI.
+          cat > pack.toml <<'EOF'
+          [install]
+          safety-prompt = false
+
+          [custom.all.nghttp2]
+          type = "local"
+          path = "nghttp2"
+          ipkg = "nghttp2.ipkg"
+          test = "test/test.ipkg"
+
+          [custom.all.nghttp2-async]
+          type = "local"
+          path = "nghttp2-async"
+          ipkg = "nghttp2-async.ipkg"
+          test = "test/test.ipkg"
+          EOF
+
+          make all nghttp2-async test
