@@ -5,7 +5,7 @@ It does not change the low-level native shim ABI or its dependencies.
 
 ## Transport interface
 
-A Transport is a pair of cancellation-aware Async operations over an
+A Transport supplies two cancellation-aware Async operations over an
 already connected byte stream. The caller owns the underlying transport.
 
 - readSome fills a prefix of a 16384-byte CArrayS and returns its length.
@@ -13,6 +13,9 @@ already connected byte stream. The caller owns the underlying transport.
 - writeSome accepts a buffer, offset and remaining length. It must
   return the positive number of accepted bytes, no greater than the
   requested slice. The driver retries the unsent suffix.
+- A gather-capable transport optionally accepts two ordered nonempty slices
+  and returns a combined positive accepted length. The driver retries the
+  unsent suffix without reusing either buffer.
 - A read and a write may run concurrently. Each direction has only
   one outstanding call.
 - Neither operation may retain the array beyond its return or
@@ -39,8 +42,8 @@ The native session is allocated before the owner starts and is released
 after all child fibers have been canceled and joined. Only that owner
 calls session operations. Reader and writer operations do not receive
 a session pointer. The input array is handed from the reader to the
-owner until consumption is complete. The output array is handed from
-the owner to the writer until every byte has been accepted.
+owner until consumption is complete. The output array, or a pair of arrays for gather-capable transports, is handed
+from the owner to the writer until every byte has been accepted.
 
 The owner handles inbox messages, attempts serialization when the output
 array is free, and services pending outbound operations. It repeats a
@@ -54,11 +57,11 @@ Resources per connection:
 | Resource | Limit |
 | --- | --- |
 | Reader buffer | 16 KiB |
-| Writer buffer | 16 KiB |
+| Writer buffers | 16 KiB, or 32 KiB with gather support |
 | Command scratch buffer | 16 KiB |
 | Shared inbox | 16 messages |
 | Reader release queue | 1 token |
-| Writer handoff queue | 1 fragment |
+| Writer handoff queue | 1 batch, at most 2 fragments |
 | Child completion queue | 4 outcomes |
 | Pending flush | 1 |
 | Scheduled outbound operations | 256, at most one per stream |

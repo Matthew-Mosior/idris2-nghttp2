@@ -16,6 +16,12 @@ export
 %foreign "C:idris_http2_send, http2-transport-idris"
 prim__send : Int32 -> AnyPtr -> Bits64 -> Bits64 -> PrimIO Int64
 
+||| Gather two bounded slices, returning a combined accepted byte count.
+|||
+export
+%foreign "C:idris_http2_sendv, http2-transport-idris"
+prim__sendv : Int32 -> AnyPtr -> Bits64 -> Bits64 -> AnyPtr -> Bits64 -> Bits64 -> PrimIO Int64
+
 ||| Configure platform-specific socket safety options.
 |||
 export

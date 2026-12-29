@@ -26,6 +26,20 @@ int main(void) {
     assert(idris_http2_send(sockets[0], out, 3, 3) == 3);
     assert(idris_http2_recv(sockets[1], in) == 3);
     assert(memcmp(in, "h2!", 3) == 0);
+    unsigned char tail[16384] = {0};
+    memcpy(tail + 7, "xyz", 3);
+    assert(idris_http2_sendv(sockets[0], out, 3, 3, tail, 16383, 2) == -EINVAL);
+    assert(idris_http2_sendv(sockets[0], out, 3, 0, tail, 7, 3) == -EINVAL);
+    assert(idris_http2_sendv(sockets[0], out, 3, 3, tail, 7, 3) == 6);
+    size_t received = 0;
+    while (received < 6) {
+        unsigned char part[16384];
+        int64_t n = idris_http2_recv(sockets[1], part);
+        assert(n > 0 && (size_t)n <= 6 - received);
+        memcpy(in + received, part, (size_t)n);
+        received += (size_t)n;
+    }
+    assert(memcmp(in, "h2!xyz", 6) == 0);
     assert(idris_http2_shutdown_write(sockets[0]) == 0);
     assert(idris_http2_recv(sockets[1], in) == 0);
     assert(idris_http2_send(sockets[1], out, 3, 3) == 3);
@@ -34,6 +48,7 @@ int main(void) {
     assert(idris_http2_recv(sockets[0], in) == 0);
     /* This must report a socket error, not terminate the process with SIGPIPE. */
     assert(idris_http2_send(sockets[0], out, 3, 3) < 0);
+    assert(idris_http2_sendv(sockets[0], out, 3, 3, tail, 7, 3) < 0);
     assert(close(sockets[0]) == 0);
     puts("PASS: HTTP/2 transport native socket tests");
     return 0;

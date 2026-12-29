@@ -46,12 +46,18 @@ retryIO sock interest act = do
 |||
 tcpTransport : PollH e => Has Errno es => Has HTTP2Error es
             => Socket d -> Fd -> Transport e es
-tcpTransport sock writeFD = MkTransport
+tcpTransport sock writeFD = MkGatherTransport
   (\buf => retryIO (cast sock) POLLIN (prim__recv (nativeFD sock) (unsafeUnwrap buf)))
   (\buf, off, len =>
     if off >= 16384 || len == 0 || len > 16384 - off
       then throw InvalidBufferRange
       else retryIO writeFD POLLOUT (prim__send (nativeFD sock) (unsafeUnwrap buf) off len))
+  (\a, ao, an, b, bo, bn =>
+    if ao >= 16384 || bo >= 16384 || an == 0 || bn == 0 ||
+       an > 16384 - ao || bn > 16384 - bo
+      then throw InvalidBufferRange
+      else retryIO writeFD POLLOUT
+        (prim__sendv (nativeFD sock) (unsafeUnwrap a) ao an (unsafeUnwrap b) bo bn))
 
 ||| Configure the socket for nonblocking polling and SIGPIPE-safe output.
 |||

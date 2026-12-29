@@ -46,7 +46,7 @@ pack run
 | `tcpClientFactory` | Supply a fresh connection to a client pool |
 | `tcpAcceptFactory` | Supply an accepted connection to the server |
 
-The socket support shim uses nonblocking recv/send, exact checked slice
+The socket support shim uses nonblocking recv/send/sendmsg, exact checked slice
 offsets, advisory readiness retries, and platform-specific SIGPIPE
 suppression. Separate owning readiness descriptors avoid competing read,
 write and accept registrations on pollers that track one waiter per
@@ -55,6 +55,11 @@ completion checks SO_ERROR rather than assuming
 that writability means success. The existing async-posix library provides
 the event loop, descriptor scope, bind and listen. The local poller provides
 readiness registration when selected by the application.
+TCP advertises two-slice gather support to the HTTP/2 driver. Both wire
+buffers remain owned by the writer until all accepted bytes are accounted
+for, including partial sendmsg results. TLS continues with one wire buffer.
+See [binary framing](binary-framing.md) for the copy boundaries.
+
 DNS resolution is not performed by these adapters. Specify an IPv4 or IPv6
 address and the matching domain explicitly when needed.
 

@@ -423,6 +423,15 @@ writePooledDataBytes : Has HTTP2Error es => Has NGHTTP2Error es
 writePooledDataBytes (MkPooledStream c _ sid) bytes end =
   writeDataBytesAsync c sid bytes end
 
+||| Write a gathered payload with bounded DATA fragments and backpressure.
+||| Use one writer per stream and reset after an interrupted message.
+|||
+export
+writePooledDataChunks : Has HTTP2Error es => Has NGHTTP2Error es
+                   => PooledStream e es -> List ByteString -> DataEnd -> Async e es ()
+writePooledDataChunks (MkPooledStream c _ sid) parts end = do
+  writeDataChunksAsync c sid parts end
+
 ||| Finish the request body after previously accepted DATA can advance.
 |||
 export

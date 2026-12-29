@@ -122,6 +122,16 @@ writeServerDataBytes (MkServerStream c _ sid done) bytes end = do
   writeDataBytesAsync c sid bytes end
   markEnd done end
 
+||| Write a gathered payload with bounded DATA fragments and backpressure.
+||| Use one writer per stream and reset after an interrupted message.
+|||
+export
+writeServerDataChunks : Has HTTP2Error es => Has NGHTTP2Error es
+                   => ServerStream e es -> List ByteString -> DataEnd -> Async e es ()
+writeServerDataChunks (MkServerStream c _ sid done) parts end = do
+  writeDataChunksAsync c sid parts end
+  markEnd done end
+
 ||| Finish the response body, optionally allowing a later trailer block.
 |||
 export

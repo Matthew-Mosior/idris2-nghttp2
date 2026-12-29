@@ -384,10 +384,18 @@ int32_t idris_h2_send(idris_h2_session *s, uint8_t *out, uint64_t cap)
         if (n < 0) return fatal(s, (int32_t)n);
         if (!n) return 0;
         if ((uint64_t)n > H2_WIRE_BYTES) return fatal(s, IDRIS_H2_LIMIT);
-        s->wire = malloc((size_t)n);
-        if (!s->wire) return fatal(s, NGHTTP2_ERR_NOMEM);
-        memcpy(s->wire, src, (size_t)n);
-        s->wire_len = (size_t)n;
+        /* The nghttp2 view is valid until the next native operation.
+         * Copy a complete prefix directly, retaining only an unsent suffix. */
+        size_t prefix = (size_t)n < cap ? (size_t)n : (size_t)cap;
+        size_t suffix = (size_t)n - prefix;
+        if (suffix) {
+            s->wire = malloc(suffix);
+            if (!s->wire) return fatal(s, NGHTTP2_ERR_NOMEM);
+            memcpy(s->wire, src + prefix, suffix);
+            s->wire_len = suffix;
+        }
+        memcpy(out, src, prefix);
+        return (int32_t)prefix;
     }
     size_t n = s->wire_len - s->wire_pos;
     if (n > cap) n = (size_t)cap;

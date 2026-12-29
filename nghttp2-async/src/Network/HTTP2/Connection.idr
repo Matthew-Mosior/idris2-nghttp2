@@ -30,7 +30,7 @@ data CommandResult a
 
 ||| The session owner's inbox.
 ||| Input transfers temporary access to the reader's fixed buffer.
-||| Written transfers temporary access back to the owner.
+||| Written transfers temporary access to all output buffers back to the owner.
 |||
 data Message : Role -> Type where
   Input : Bits64 -> Message role
@@ -320,20 +320,40 @@ writeAll transport buf off remaining =
         then throw (InvalidWriteCount n remaining)
         else writeAll transport buf (off + n) (remaining - n)
 
-||| Serialize transport writes independently of native session operations.
-||| Acknowledge the buffer only after its complete prefix was accepted.
+||| Write two serialized prefixes, preserving partial progress across both.
+||| Once the first is exhausted, use the ordinary single-buffer writer.
 |||
-writeLoop : Has HTTP2Error es => Transport e es -> WireBuffer
-         -> Async e es Bits64 -> (Message role -> Async e es ())
+writeGather : Has HTTP2Error es => Transport e es -> GatherWriter e es
+           -> WireBuffer -> Bits64 -> Bits64 -> WireBuffer -> Bits64 -> Async e es ()
+writeGather transport gather first off remaining second n =
+  if remaining == 0
+    then writeAll transport second 0 n
+    else do
+      used <- gather first off remaining second 0 n
+      if used == 0 || used > remaining + n
+        then throw (InvalidWriteCount used (remaining + n))
+        else if used < remaining
+          then writeGather transport gather first (off + used) (remaining - used) second n
+          else writeAll transport second (used - remaining) (n - (used - remaining))
+
+||| Serialize transport writes independently of native session operations.
+||| Acknowledge both buffers only after their complete prefixes were accepted.
+|||
+writeLoop : Has HTTP2Error es => Transport e es -> WireBuffer -> Maybe WireBuffer
+         -> Async e es (Bits64, Bits64) -> (Message role -> Async e es ())
          -> Async e es ()
-writeLoop transport buf next post = do
-  n <- next
-  writeAll transport buf 0 n
+writeLoop transport buf extra next post = do
+  (n, m) <- next
+  case (extra, gatherWriter transport) of
+    (Just second, Just gather) =>
+      if m == 0 then writeAll transport buf 0 n
+                else writeGather transport gather buf 0 n second m
+    _ => writeAll transport buf 0 n
   post Written
-  writeLoop transport buf next post
+  writeLoop transport buf extra next post
 
 ||| The owner's private control state.
-||| At most one output prefix and one flush promise may be outstanding.
+||| At most one output batch and one flush promise may be outstanding.
 |||
 record OwnerState where
   constructor MkOwnerState
@@ -348,17 +368,17 @@ record Channels (role : Role) (e : Type) (es : List Type) where
   lifecycle : Lifecycle
   next : Async e es (Message role)
   releaseRead : Async e es ()
-  writeNext : Bits64 -> Async e es ()
+  writeNext : (Bits64, Bits64) -> Async e es ()
 
-||| Produce at most one output fragment if the writer owns no prefix.
+||| Produce one or two output fragments if the writer owns no batch.
 ||| Never await an application queue or another transport operation here.
 |||
 offer : Has NGHTTP2Error es
      => Has HTTP2Error es
-     => Session role -> WireBuffer
+     => Session role -> WireBuffer -> Maybe WireBuffer
      -> ActionSink -> Channels role e es -> OwnerState
      -> Async e es OwnerState
-offer s wire sink channels state =
+offer s wire extra sink channels state =
   if state.busy
     then pure state
     else do
@@ -371,7 +391,13 @@ offer s wire sink channels state =
             Just reply => lift1 (putOnce1 reply (Right ()))
           pure (MkOwnerState False Nothing state.writes)
         else do
-          channels.writeNext n
+          m <- case extra of
+            Nothing => pure 0
+            Just second => do
+              k <- nghttp2 (send s second 16384)
+              drain s sink
+              pure k
+          channels.writeNext (n, m)
           pure (MkOwnerState True state.pending state.writes)
 
 ||| Execute a native request and track its ID before draining callbacks.
@@ -486,21 +512,21 @@ handleMessage s input cmdBuf sink channels state (Flush reply) =
 |||
 ownerLoop : Has NGHTTP2Error es
          => Has HTTP2Error es
-         => Session role -> WireBuffer -> WireBuffer -> WireBuffer
+         => Session role -> WireBuffer -> WireBuffer -> Maybe WireBuffer -> WireBuffer
          -> ActionSink -> Channels role e es
          -> OwnerState -> Async e es ()
-ownerLoop s input output cmdBuf sink channels state = do
-  ready <- offer s output sink channels state
+ownerLoop s input output extra cmdBuf sink channels state = do
+  ready <- offer s output extra sink channels state
   (waiting, progressed) <- lift1 (serviceWrites s cmdBuf ready.writes)
   let scheduled : OwnerState
       scheduled = MkOwnerState ready.busy ready.pending waiting
   if progressed then drain s sink else pure ()
   if progressed && not scheduled.busy
-    then ownerLoop s input output cmdBuf sink channels scheduled
+    then ownerLoop s input output extra cmdBuf sink channels scheduled
     else do
       msg <- channels.next
       next <- handleMessage s input cmdBuf sink channels scheduled msg
-      ownerLoop s input output cmdBuf sink channels next
+      ownerLoop s input output extra cmdBuf sink channels next
 
 ||| Recover the application outcome and propagate its typed errors.
 |||
@@ -612,6 +638,41 @@ writeDataBytesAsync : Has HTTP2Error es => Has NGHTTP2Error es
                    -> DataEnd -> Async e es ()
 writeDataBytesAsync c sid bytes end = scheduleWrite c (StageData sid bytes end)
 
+||| Send an arbitrary immutable chunk as bounded zero-copy views.
+||| The final view alone receives the requested body end marker.
+|||
+writeChunk : Has HTTP2Error es => Has NGHTTP2Error es
+          => Connection role e es -> StreamId -> ByteString -> DataEnd -> Async e es ()
+writeChunk c sid bytes end =
+  if BS.length bytes <= 16384
+    then writeDataBytesAsync c sid bytes end
+    else do
+      writeDataBytesAsync c sid (BS.take 16384 bytes) MoreData
+      writeChunk c sid (BS.drop 16384 bytes) end
+
+||| Write nonempty chunks in order, awaiting capacity for each fragment.
+|||
+writeChunks : Has HTTP2Error es => Has NGHTTP2Error es
+           => Connection role e es -> StreamId -> List ByteString -> DataEnd -> Async e es ()
+writeChunks c sid [] MoreData = pure ()
+writeChunks c sid [] end = writeDataBytesAsync c sid BS.empty end
+writeChunks c sid [bytes] end = writeChunk c sid bytes end
+writeChunks c sid (bytes :: rest) end = do
+  writeChunk c sid bytes MoreData
+  writeChunks c sid rest end
+
+||| Gather immutable chunks without concatenating or unpacking their bytes.
+||| Use exactly one writer per stream for the entire operation.
+||| Empty chunks are ignored, and an empty MoreData is a no-op.
+||| Cancellation may leave an admitted prefix, so reset rather than replay it.
+|||
+export
+writeDataChunksAsync : Has HTTP2Error es => Has NGHTTP2Error es
+                    => Connection role e es -> StreamId -> List ByteString
+                    -> DataEnd -> Async e es ()
+writeDataChunksAsync c sid parts end =
+  writeChunks c sid (Prelude.List.filter (not . BS.null) parts) end
+
 ||| End a body asynchronously, preserving the order of already accepted DATA.
 ||| MoreData is invalid for an empty write.
 |||
@@ -719,12 +780,12 @@ probePing c@(MkConnection _ tracker post) timeout = do
 supervise : Has NGHTTP2Error es
          => Has HTTP2Error es
          => Session role -> Transport e es -> WireBuffer -> WireBuffer
-         -> WireBuffer -> ActionSink
+         -> Maybe WireBuffer -> WireBuffer -> ActionSink
          -> (Connection role e es -> Async e es a) -> Async e es a
-supervise s transport input output cmdBuf sink use = do
+supervise s transport input output extra cmdBuf sink use = do
   inbox <- bqueueOf (Message role) 16
   released <- bqueueOf () 1
-  outbound <- bqueueOf Bits64 1
+  outbound <- bqueueOf (Bits64, Bits64) 1
   done <- bqueueOf (Either (Outcome es a) (Outcome es ())) 4
   bracket
     (lift1 newLifecycle)
@@ -737,10 +798,10 @@ supervise s transport input output cmdBuf sink use = do
             (readLoop transport input (enqueue inbox) (dequeue released))
             (enqueue done . Right)
       let writer : Async e es () = guaranteeCase
-            (writeLoop transport output (dequeue outbound) (enqueue inbox))
+            (writeLoop transport output extra (dequeue outbound) (enqueue inbox))
             (enqueue done . Right)
       let owner : Async e es () = guaranteeCase
-            (ownerLoop s input output cmdBuf (trackedSink life tracker sink) channels
+            (ownerLoop s input output extra cmdBuf (trackedSink life tracker sink) channels
                        (MkOwnerState False Nothing []))
             (enqueue done . Right)
       let application : Async e es a = guaranteeCase
@@ -778,7 +839,10 @@ withActionDriver role transport sink use =
     withWireBuffer $ \input =>
       withWireBuffer $ \output =>
         withWireBuffer $ \cmdBuf =>
-          supervise s transport input output cmdBuf sink use
+          case gatherWriter transport of
+            Nothing => supervise s transport input output Nothing cmdBuf sink use
+            Just _ => withWireBuffer $ \extra =>
+              supervise s transport input output (Just extra) cmdBuf sink use
 
 ||| Adapt the original event sink without requesting any native actions.
 |||

@@ -588,14 +588,14 @@ managedClient transport =
     bytes <- managedResponse d live []
     ensure (bytes == [1,2,3])
 
-||| Run both endpoints with configurable wire fragments and propagate errors.
+||| Run already scoped transport endpoints and join both tasks.
 |||
-managedPairSized : Bits64
-                -> (Transport Poll [NGHTTP2Error, HTTP2Error] -> TestAsync ())
-                -> (Transport Poll [NGHTTP2Error, HTTP2Error] -> TestAsync ())
-                -> TestAsync ()
-managedPairSized fragment clientApp serverApp = do
-  (c,s) <- memoryPairSized fragment
+runManagedPair : Transport Poll [NGHTTP2Error, HTTP2Error]
+              -> Transport Poll [NGHTTP2Error, HTTP2Error]
+              -> (Transport Poll [NGHTTP2Error, HTTP2Error] -> TestAsync ())
+              -> (Transport Poll [NGHTTP2Error, HTTP2Error] -> TestAsync ())
+              -> TestAsync ()
+runManagedPair c s clientApp serverApp = do
   done <- bqueueOf (Outcome [NGHTTP2Error, HTTP2Error] ()) 2
   bracket
     (start (guaranteeCase (clientApp c) (enqueue done)))
@@ -614,6 +614,16 @@ managedPairSized fragment clientApp serverApp = do
       cancel f
       _ <- join f
       pure ())
+
+||| Run both endpoints with configurable wire fragments and propagate errors.
+|||
+managedPairSized : Bits64
+                -> (Transport Poll [NGHTTP2Error, HTTP2Error] -> TestAsync ())
+                -> (Transport Poll [NGHTTP2Error, HTTP2Error] -> TestAsync ())
+                -> TestAsync ()
+managedPairSized fragment clientApp serverApp = do
+  (c,s) <- memoryPairSized fragment
+  runManagedPair c s clientApp serverApp
 
 ||| Run both endpoints using short writes and propagate the first error.
 |||
@@ -1500,7 +1510,7 @@ backpressureClient allowFirst transport = do
     writeDataBytesAsync c first (BS.replicate 16 1) MoreData
     let blocked : TestAsync () = do
           lift1 (putOnce1 entered ())
-          writeDataBytesAsync c first (BS.singleton 99) MoreData
+          writeDataChunksAsync c first [BS.singleton 99, BS.singleton 100] MoreData
           lift1 (putOnce1 committed ())
     bracket (start blocked)
       (\f => do
@@ -1560,7 +1570,7 @@ pooledWriteChecks = do
       awaitOnce ready
       awaitPooledBodyWritable stream
       writePooledData stream (Data.List.replicate 16 1) MoreData
-      writePooledDataBytes stream (BS.take 2 (BS.drop 1 (BS.pack [99,2,3,98]))) MoreData
+      writePooledDataChunks stream [BS.empty, BS.take 2 (BS.drop 1 (BS.pack [99,2,3,98]))] MoreData
       finishPooledBody stream BeforeTrailers
       sendPooledTrailers stream [header "x-end" "yes"]
       bytes <- sharedResponse stream []
@@ -1774,7 +1784,7 @@ serverAdmissionChecks = do
             lift1 (putDeferred1 entered ())
             await proceed
             respondServer stream [header ":status" "200"] StreamingBody
-            writeServerData stream [1,2,3] BeforeTrailers
+            writeServerDataChunks stream [BS.pack [1,2], BS.empty, BS.singleton 3] BeforeTrailers
             sendServerTrailers stream [header "grpc-status" "0"]
   let cfg : ServerConfig = {maxConnections := 1} defaultServerConfig
   withHTTP2Server cfg handler $ \supervisor => do
@@ -1955,11 +1965,169 @@ serverAgeChecks = do
         _ => throw InvalidState
       await finalized
 
+||| Decode all complete messages in one supplied slice.
+|||
+checkSlice : MessageDecoder -> ByteString -> List (Bool, Nat, Bits8)
+          -> TestAsync (MessageDecoder, List (Bool, Nat, Bits8))
+checkSlice decoder input expected =
+  case decodeMessage decoder input of
+    Left _ => throw InvalidState
+    Right (NeedInput next) => pure (next, expected)
+    Right (MessageReady msg next rest) =>
+      case expected of
+        [] => throw InvalidState
+        (flag, n, byte) :: more => do
+          let bytes = messageBytes msg
+          ensure (messageCompressed msg == flag && messageSize msg == n)
+          ensure (BS.length bytes == n && BS.all (== byte) bytes)
+          checkSlice next rest more
+
+||| Feed each chunk independently, carrying only partial-message state.
+|||
+checkSlices : MessageDecoder -> List ByteString -> List (Bool, Nat, Bits8)
+           -> TestAsync ()
+checkSlices decoder [] expected = do
+  ensure (null expected)
+  case finishDecoder decoder of
+    Right () => pure ()
+    Left _ => throw InvalidState
+checkSlices decoder (chunk :: rest) expected = do
+  (next, pending) <- checkSlice decoder chunk expected
+  checkSlices next rest pending
+
+||| Split a small fixture at every byte boundary, including header boundaries.
+|||
+checkBoundaries : Nat -> ByteString -> List (Bool, Nat, Bits8) -> TestAsync ()
+checkBoundaries Z wire expected =
+  checkSlices (newMessageDecoder 32) [wire] expected
+checkBoundaries (S n) wire expected = do
+  checkSlices (newMessageDecoder 32) [BS.take (S n) wire, BS.drop (S n) wire] expected
+  checkBoundaries n wire expected
+
+||| Check empty, compressed, coalesced, sliced and malformed envelopes.
+|||
+framingChecks : TestAsync ()
+framingChecks = do
+  let wire = BS.pack [0,0,0,0,3,9,9,9,1,0,0,0,0,0,0,0,0,2,255,255]
+  let expected : List (Bool, Nat, Bits8) = [(False,3,9),(True,0,0),(False,2,255)]
+  checkBoundaries (BS.length wire) wire expected
+  checkSlices (newMessageDecoder 32) [BS.empty, wire, BS.empty] expected
+  checkSlices (newMessageDecoderWithLimits 0 0) [BS.pack [0,0,0,0,0]] [(False,0,0)]
+  checkSlices (newMessageDecoder 32) (map BS.singleton (BS.unpack wire)) expected
+  case decodeMessage (newMessageDecoder 32) (BS.pack [2]) of
+    Left (InvalidCompressionFlag 2) => pure ()
+    _ => throw InvalidState
+  case decodeMessage (newMessageDecoder 32) (BS.pack [0,255,255,255,255]) of
+    Left (MessageTooLarge n 32) => ensure (n == 4294967295)
+    _ => throw InvalidState
+  case decodeMessage (newMessageDecoder 32) (BS.pack [0,0,0]) of
+    Right (NeedInput d) => case finishDecoder d of
+      Left (TruncatedMessageHeader 3) => pure ()
+      _ => throw InvalidState
+    _ => throw InvalidState
+  case decodeMessage (newMessageDecoder 32) (BS.pack [0,0,0,0,4,7]) of
+    Right (NeedInput d) => case finishDecoder d of
+      Left (TruncatedMessageBody 3) => pure ()
+      _ => throw InvalidState
+    _ => throw InvalidState
+  case decodeMessage (newMessageDecoderWithLimits 32 1) (BS.pack [0,0,0,0,2,7]) of
+    Right (NeedInput d) => case decodeMessage d (BS.singleton 7) of
+      Left (TooManyMessageSlices 1) => pure ()
+      _ => throw InvalidState
+    _ => throw InvalidState
+  let msg = binaryMessage False [BS.empty, BS.drop 1 (BS.pack [0,9,9,9])]
+  case encodeMessage 2 msg of
+    Left (MessageTooLarge 3 2) => pure ()
+    _ => throw InvalidState
+  case encodeMessage 3 msg of
+    Right chunks => checkSlices (newMessageDecoder 3) chunks [(False,3,9)]
+    Left _ => throw InvalidState
+
+||| Read payloads incrementally within their managed event leases.
+||| The decoder retains views independently of the native event queue.
+|||
+framedRequest : ManagedDispatcher Server -> StreamId -> MessageDecoder
+             -> List (Bool, Nat, Bits8) -> TestAsync ()
+framedRequest d sid decoder expected = do
+  (next, pending, ended) <- withStreamEvent d sid $ \event => case event of
+    Nothing => throw InvalidState
+    Just ev => case ev.metadata.kind of
+      DataChunk => do
+        (next, pending) <- checkSlice decoder ev.firstBytes expected
+        pure (next, pending, False)
+      FrameReceived => case ev.metadata.frame of
+        DataFrame => pure (decoder, expected, ev.metadata.flags `mod` 2 == 1)
+        _ => pure (decoder, expected, False)
+      _ => pure (decoder, expected, False)
+  if ended
+    then checkSlices next [] pending
+    else framedRequest d sid next pending
+
+||| Consume a message spanning provider fragments, then acknowledge it.
+|||
+framedServer : Transport Poll [NGHTTP2Error, HTTP2Error] -> TestAsync ()
+framedServer transport =
+  withManagedDriver Server transport defaultDispatchLimits discard $ \c,d => do
+    sid <- acceptManagedStream d
+    managedHeaders d sid
+    framedRequest d sid (newMessageDecoder 40000) [(False,33001,77),(True,0,0)]
+    command c (Respond sid [header ":status" "200"] NoBody)
+    flush c
+    ensure (!(managedEnd d sid) == 0)
+
+||| Stage a header and large nonzero-offset payload without concatenation.
+|||
+framedClient : Transport Poll [NGHTTP2Error, HTTP2Error] -> TestAsync ()
+framedClient transport =
+  withManagedDriver Client transport defaultDispatchLimits discard $ \c,d => do
+    sid <- openManagedStream c d sharedHeaders StreamingBody
+    let msg = binaryMessage False [BS.drop 5 (BS.replicate 33006 77)]
+    case encodeMessage 40000 msg of
+      Left _ => throw InvalidState
+      Right chunks => writeDataChunksAsync c sid chunks MoreData
+    case encodeMessage 40000 (binaryMessage True []) of
+      Left _ => throw InvalidState
+      Right chunks => writeDataChunksAsync c sid (chunks ++ [BS.empty]) EndStream
+    ensure (null !(managedResponse d sid []))
+
+||| Exercise real HTTP/2 fragmentation and incremental managed consumption.
+|||
+framedRoundTrip : TestAsync ()
+framedRoundTrip = managedPairSized 1024 framedClient framedServer
+
+||| Simulate gather short writes, including progress across a slice boundary.
+||| The underlying bounded transport may accept fewer than the requested bytes.
+|||
+testGatherTransport : Ref World Nat -> Transport Poll [NGHTTP2Error, HTTP2Error]
+                   -> Transport Poll [NGHTTP2Error, HTTP2Error]
+testGatherTransport calls transport = MkGatherTransport transport.readSome transport.writeSome
+  (\a, ao, an, b, bo, bn => do
+    lift1 (casupdate1 calls (\n => (S n, ())))
+    first <- transport.writeSome a ao an
+    if first < an
+      then pure first
+      else do
+        second <- transport.writeSome b bo (min bn 3)
+        pure (first + second))
+
+||| Exercise the two-buffer handoff with deterministically short gather writes.
+|||
+framedGatherRoundTrip : TestAsync ()
+framedGatherRoundTrip = do
+  (c,s) <- memoryPairSized 1024
+  calls <- lift1 (ref1 (the Nat 0))
+  runManagedPair (testGatherTransport calls c) (testGatherTransport calls s)
+    framedClient framedServer
+  ensure (!(lift1 (read1 calls)) > 0)
+
 ||| Run the asynchronous HTTP/2 tests through the POSIX event loop.
 |||
 main : IO ()
 main = simpleApp $ do
   result <- attempt (the (TestAsync ()) (do
+    framingChecks
+    framedRoundTrip
+    framedGatherRoundTrip
     roundTrip
     zeroWrite
     badRead

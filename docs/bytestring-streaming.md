@@ -14,12 +14,14 @@ managed storage. No new allocator or foreign-pointer finalizer is needed.
 | Async producer | `writeDataBytesAsync connection stream bytes end` |
 | Multiplexed pool | `writePooledDataBytes stream bytes end` |
 | Server | `writeServerDataBytes stream bytes end` |
+| Gathered streaming | `writeDataChunksAsync`, `writePooledDataChunks`, `writeServerDataChunks` |
 
 The ByteString payload is immutable, including when a nonzero-offset view
 is submitted. The native shim checks offset and length against the actual
 managed buffer capacity. A DATA fragment is bounded at 16384 bytes, and
 empty MoreData is invalid. Use the same backpressure and cancellation
-rules as the existing list APIs.
+rules as the existing list APIs. For larger messages or lists of slices see
+[binary framing and gathered streaming](binary-framing.md).
 
 ```idris
 import Data.ByteString as BS

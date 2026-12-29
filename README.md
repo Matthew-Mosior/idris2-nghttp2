@@ -231,12 +231,13 @@ flowchart TD
 
 | Module | Operations |
 | --- | --- |
-| `Network.HTTP2.Transport` | `Transport`, `WireBuffer` |
+| `Network.HTTP2.Transport` | `Transport`, `WireBuffer`, `GatherWriter` |
+| `Network.HTTP2.Framing` | `BinaryMessage`, `MessageDecoder`, `decodeMessage`, `encodeMessage` |
 | `Network.HTTP2.Command` | Role-indexed `Command` |
 | `Network.HTTP2.Event` | `OwnedEvent`, `EventSink`, `firstBytes`, `secondBytes` |
 | `Network.HTTP2.Error` | `HTTP2Error` |
 | `Network.HTTP2.Connection` | `Connection`, `withDriver`, `command`, `flush` |
-| | `writeDataAsync`, `writeDataBytesAsync`, `finishBodyAsync`, `submitTrailersAsync` |
+| | `writeDataAsync`, `writeDataBytesAsync`, `writeDataChunksAsync`, `finishBodyAsync`, `submitTrailersAsync` |
 | | `awaitBodyWritable`, `awaitTrailersWritable` |
 
 `withDriver` accepts an already connected, cancellation-aware byte
@@ -321,6 +322,18 @@ write functions and payload projections remain available for compatibility.
 
 See [ByteString streaming](docs/bytestring-streaming.md) for the API,
 ownership, migration, bounds, and copy boundaries.
+
+## Binary framing and gathered streaming
+
+Incremental gRPC-compatible message envelopes support arbitrary DATA
+boundaries, bounded payload and slice accumulation, and immutable payload
+views. Large outgoing messages are fragmented without concatenation, using
+the same asynchronous flow-control scheduler. TCP can gather two already
+serialized wire fragments in a single nonblocking syscall. TLS retains its
+existing single-buffer transport path.
+
+See [binary framing and gathered streaming](docs/binary-framing.md) for
+decoder contracts, chunked writes, transport capability and copy boundaries.
 
 ## Transport validation and benchmarks
 

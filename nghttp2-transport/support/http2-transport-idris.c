@@ -14,6 +14,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 
 #define CAP 16384u
 
@@ -30,6 +31,26 @@ int64_t idris_http2_send(int fd, const void *buf, uint64_t off, uint64_t len) {
     flags |= MSG_NOSIGNAL;
 #endif
     ssize_t n = send(fd, (const unsigned char *)buf + off, (size_t)len, flags);
+    return n < 0 ? -(int64_t)errno : (int64_t)n;
+}
+
+/* Gather two bounded serialized slices in one SIGPIPE-safe syscall. */
+int64_t idris_http2_sendv(int fd, const void *a, uint64_t ao, uint64_t an,
+                         const void *b, uint64_t bo, uint64_t bn) {
+    if (!a || !b || ao >= CAP || bo >= CAP || !an || !bn ||
+        an > CAP - ao || bn > CAP - bo) return -EINVAL;
+    struct iovec vec[2] = {
+        { (void *)((const unsigned char *)a + ao), (size_t)an },
+        { (void *)((const unsigned char *)b + bo), (size_t)bn }
+    };
+    struct msghdr msg = {0};
+    msg.msg_iov = vec;
+    msg.msg_iovlen = 2;
+    int flags = MSG_DONTWAIT;
+#ifdef MSG_NOSIGNAL
+    flags |= MSG_NOSIGNAL;
+#endif
+    ssize_t n = sendmsg(fd, &msg, flags);
     return n < 0 ? -(int64_t)errno : (int64_t)n;
 }
 
