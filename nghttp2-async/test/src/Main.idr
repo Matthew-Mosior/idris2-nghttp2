@@ -6,6 +6,8 @@ import Data.Linear.ELift1
 import Data.Linear.Ref1
 import Data.List
 import Data.Vect
+import Data.String
+import FramingFuzz
 import IO.Async
 import IO.Async.BQueue
 import IO.Async.Loop.Posix
@@ -2120,56 +2122,79 @@ framedGatherRoundTrip = do
     framedClient framedServer
   ensure (!(lift1 (read1 calls)) > 0)
 
-||| Run the asynchronous HTTP/2 tests through the POSIX event loop.
+||| Run reproducible malformed-message cases with a diagnostic case index.
 |||
-main : IO ()
-main = simpleApp $ do
-  result <- attempt (the (TestAsync ()) (do
-    framingChecks
-    framedRoundTrip
-    framedGatherRoundTrip
-    roundTrip
-    zeroWrite
-    badRead
-    closedHandle
-    dispatchChecks
-    dispatchWake
-    dispatchCanceledReader
-    dispatchClosed
-    muxRoundTrip
-    managedRoundTrip
-    managedCapacity
-    lifecycleChecks
-    gracefulRoundTrip
-    cutoffRoundTrip
-    gracefulEOF
-    unexpectedEOF
-    poolRoundTrip
-    poolStartupFailure
-    pingTrackerChecks
-    pingRoundTrip
-    pingTimeoutCheck
-    idleKeepaliveReplacement
-    settingsCapacityChecks
-    sharedScale 2
-    sharedScale 1
-    sharedDynamic
-    sharedGoAway
-    sharedUnhealthy
-    writeQueueChecks
-    backpressureRoundTrip
-    pooledWriteChecks
-    connectionWindowChecks
-    resetWriteChecks
-    closedWriteChecks
-    serverAdmissionChecks
-    serverStartupChecks
-    serverIdleChecks
-    serverPingChecks
-    serverConcurrentChecks
-    serverAgeChecks))
+fuzzMessages : Nat -> TestAsync ()
+fuzzMessages cases =
+  case framingFuzz cases 1211254362 of
+    Nothing => liftIO (putStrLn ("PASS: binary framing fuzz cases=" ++ show cases))
+    Just i => do
+      liftIO (putStrLn ("FAIL: binary framing fuzz case=" ++ show i ++ " seed=1211254362"))
+      throw InvalidState
+
+||| Run an asynchronous test action and report typed failures.
+|||
+runTests : TestAsync () -> IO ()
+runTests checks = simpleApp $ do
+  result <- attempt checks
   case result of
     Right () => liftIO (putStrLn "PASS: nghttp2 asynchronous driver tests")
     Left (Here e) => liftIO (putStrLn ("FAIL: " ++ show e) >> exitFailure)
     Left (There (Here e)) =>
       liftIO (putStrLn ("FAIL: " ++ show e) >> exitFailure)
+
+||| Run the asynchronous HTTP/2 tests through the POSIX event loop.
+|||
+main : IO ()
+main = do
+  args <- getArgs
+  case drop 1 args of
+    ["--framing-fuzz", count] => case parsePositive {a = Nat} count of
+      Just (S n) => runTests (fuzzMessages (S n))
+      _ => exitFailure
+    [] => runTests $ do
+      fuzzMessages 3000
+      framingChecks
+      framedRoundTrip
+      framedGatherRoundTrip
+      roundTrip
+      zeroWrite
+      badRead
+      closedHandle
+      dispatchChecks
+      dispatchWake
+      dispatchCanceledReader
+      dispatchClosed
+      muxRoundTrip
+      managedRoundTrip
+      managedCapacity
+      lifecycleChecks
+      gracefulRoundTrip
+      cutoffRoundTrip
+      gracefulEOF
+      unexpectedEOF
+      poolRoundTrip
+      poolStartupFailure
+      pingTrackerChecks
+      pingRoundTrip
+      pingTimeoutCheck
+      idleKeepaliveReplacement
+      settingsCapacityChecks
+      sharedScale 2
+      sharedScale 1
+      sharedDynamic
+      sharedGoAway
+      sharedUnhealthy
+      writeQueueChecks
+      backpressureRoundTrip
+      pooledWriteChecks
+      connectionWindowChecks
+      resetWriteChecks
+      closedWriteChecks
+      serverAdmissionChecks
+      serverStartupChecks
+      serverIdleChecks
+      serverPingChecks
+      serverConcurrentChecks
+      serverAgeChecks
+    _ => putStrLn "Unknown async test option" >> exitFailure

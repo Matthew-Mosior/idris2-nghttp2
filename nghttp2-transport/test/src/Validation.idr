@@ -365,6 +365,71 @@ interopServe factory = do
         recover !(awaitServerConnection ticket)
       _ => require "interop admission" False
 
+||| Recognize HEAD while consuming the full initial request header block.
+|||
+conformanceHeaders : ServerStream Poll [NGHTTP2Error, HTTP2Error, TransportError, OpenSSLError, Errno]
+                  -> Bool -> ValidationAsync Bool
+conformanceHeaders stream headMethod = do
+  (nextHead, ended) <- withServerStreamEvent stream $ \case
+    Nothing => throw InvalidState
+    Just ev => case (ev.metadata.kind, ev.metadata.frame) of
+      (HeaderField, _) => pure (headMethod ||
+        (ev.firstBytes == BS.pack [58,109,101,116,104,111,100] &&
+         ev.secondBytes == BS.pack [72,69,65,68]), False)
+      (FrameReceived, HeadersFrame) => pure (headMethod, True)
+      (StreamEnded, _) => throw InvalidState
+      _ => pure (headMethod, False)
+  if ended then pure nextHead else conformanceHeaders stream nextHead
+
+||| Respond to initial headers without waiting for the request body to end.
+||| h2spec needs a nonempty DATA response to exercise outbound flow control.
+|||
+conformanceHandler : ServerStream Poll [NGHTTP2Error, HTTP2Error, TransportError, OpenSSLError, Errno]
+                  -> ValidationAsync ()
+conformanceHandler stream = do
+  headMethod <- conformanceHeaders stream False
+  if headMethod
+    then respondServer stream [header ":status" "200"] NoBody
+    else do
+      respondServer stream [header ":status" "200"] StreamingBody
+      writeServerDataBytes stream (BS.replicate 16384 1) EndStream
+
+||| Accept repeated independent test connections, including intentional errors.
+||| The supervising process owns the overall deadline.
+|||
+conformanceLoop : ServerSupervisor Poll [NGHTTP2Error, HTTP2Error, TransportError, OpenSSLError, Errno]
+               -> Factory -> ValidationAsync ()
+conformanceLoop supervisor factory = do
+  admission <- tryServeConnection supervisor factory
+  case admission of
+    ConnectionAccepted ticket => do
+      outcome <- awaitServerConnection ticket
+      case outcome of
+        Succeeded () => pure ()
+        Canceled => liftIO (putStrLn "Conformance connection canceled")
+        Error _ => liftIO (putStrLn "Conformance connection ended with a typed error")
+      conformanceLoop supervisor factory
+    ConnectionLimitReached => do
+      sleep (fromNano 1000000)
+      conformanceLoop supervisor factory
+    ServerDraining => throw ConnectionDraining
+
+||| Serve the conformance tool over an ephemeral loopback TCP listener.
+||| A malformed peer cannot retire the listener or other connection scopes.
+|||
+export
+conformanceServe : ValidationAsync ()
+conformanceServe =
+  withTCPListener {d = AF_INET} (IP4 [127,0,0,1] 0) 16 $ \listener => do
+    addr <- getsockname listener
+    liftIO (putStrLn ("PORT " ++ show addr.port) >> fflush stdout)
+    withHTTP2Server defaultServerConfig conformanceHandler $ \supervisor => do
+        result <- parTraverse (\_ => conformanceLoop supervisor (tcpAcceptFactory listener))
+                              (Data.List.replicate 8 ())
+        case result of
+          Nothing => throw WorkerStopped
+          Just _ => pure ()
+
 ||| Announce the listener port and flush stdout for an external process.
 |||
 export

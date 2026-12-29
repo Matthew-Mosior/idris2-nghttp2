@@ -70,3 +70,47 @@ SANITIZER_FLAGS ?= -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
 
 test-sanitize: .native/test-sanitize
 	.native/test-sanitize
+
+# Reproducible frame fuzzing, also usable with the existing sanitizer flags.
+FUZZ_CASES ?= 10000
+FUZZ_SEED ?= 1211254362
+.PHONY: fuzz-frames fuzz-frames-sanitize probe-stream-id
+.native/fuzz: ../test/fuzz.c nghttp2-idris.c nghttp2-idris.h Makefile | check-version
+	mkdir -p .native
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 -I. ../test/fuzz.c nghttp2-idris.c $(LDFLAGS) $(LDLIBS) -o $@
+
+.native/fuzz-sanitize: ../test/fuzz.c nghttp2-idris.c nghttp2-idris.h Makefile | check-version
+	mkdir -p .native
+	$(CC) $(CPPFLAGS) $(SANITIZER_FLAGS) -std=c11 -I. ../test/fuzz.c nghttp2-idris.c $(LDFLAGS) $(LDLIBS) -o $@
+
+fuzz-frames: .native/fuzz
+	.native/fuzz $(FUZZ_CASES) $(FUZZ_SEED)
+
+fuzz-frames-sanitize: .native/fuzz-sanitize
+	.native/fuzz-sanitize $(FUZZ_CASES) $(FUZZ_SEED)
+
+# Known conformance diagnostic, deliberately returns failure if GOAWAY is absent.
+probe-stream-id: .native/fuzz
+	.native/fuzz --stream-id-probe
+
+.PHONY: build-conformance
+.native/conformance: ../test/conformance.c nghttp2-idris.c nghttp2-idris.h Makefile | check-version
+	mkdir -p .native
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 -I. ../test/conformance.c nghttp2-idris.c $(LDFLAGS) $(LDLIBS) -o $@
+
+build-conformance: .native/conformance
+
+NATIVE_BENCH_ROUNDS ?= 16384
+# Override BASELINE_SUPPORT with an unmodified ByteString-era checkout.
+BASELINE_SUPPORT ?=
+.PHONY: build-native-benchmark build-baseline-benchmark
+.native/benchmark: ../test/benchmark.c nghttp2-idris.c nghttp2-idris.h Makefile | check-version
+	mkdir -p .native
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 -I. ../test/benchmark.c nghttp2-idris.c $(LDFLAGS) $(LDLIBS) -o $@
+
+build-native-benchmark: .native/benchmark
+
+build-baseline-benchmark: check-version
+	@test -n "$(BASELINE_SUPPORT)" || { echo "Set BASELINE_SUPPORT" >&2; exit 1; }
+	mkdir -p .native
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 -I"$(BASELINE_SUPPORT)" ../test/benchmark.c "$(BASELINE_SUPPORT)/nghttp2-idris.c" $(LDFLAGS) $(LDLIBS) -o .native/benchmark-baseline

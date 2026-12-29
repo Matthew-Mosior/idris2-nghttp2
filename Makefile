@@ -79,3 +79,53 @@ test-transport-tcp-repeat: build-transport-tests
 test-sanitize:
 	$(MAKE) -C nghttp2/support test-sanitize
 	$(MAKE) -C nghttp2-transport/support test-sanitize
+
+# Release candidate checks are kept separate from the normal package tests.
+H2SPEC ?= h2spec
+H2SPEC_SPECS ?=
+RC_RESULTS ?= build/rc
+H2SPEC_STRICT ?= 0
+FUZZ_CASES ?= 10000
+FUZZ_SEED ?= 1211254362
+FRAMING_FUZZ_CASES ?= 10000
+ASYNC_TEST = nghttp2-async/test/build/exec/nghttp2-async-test
+SOAK_REPEATS ?= 3
+SOAK_TIMEOUT_MS ?= 1800000
+BENCH_REPEATS ?= 5
+NATIVE_BENCH_ROUNDS ?= 16384
+BASELINE_SUPPORT ?=
+BASELINE_TRANSPORT_TEST ?=
+.PHONY: build-async-tests conformance-native conformance-transport fuzz-frames fuzz-frames-sanitize fuzz-messages soak-rc benchmark-compare-native benchmark-compare-transport
+
+build-async-tests:
+	cd nghttp2-async/test && $(PACK) build test.ipkg
+
+conformance-native:
+	$(MAKE) -C nghttp2/support build-conformance
+	H2SPEC="$(H2SPEC)" H2SPEC_STRICT="$(H2SPEC_STRICT)" RC_RESULTS="$(RC_RESULTS)" $(NODE) scripts/conformance.mjs native $(H2SPEC_SPECS)
+
+conformance-transport: build-transport-tests
+	H2SPEC="$(H2SPEC)" H2SPEC_STRICT="$(H2SPEC_STRICT)" RC_RESULTS="$(RC_RESULTS)" $(NODE) scripts/conformance.mjs async $(H2SPEC_SPECS)
+
+fuzz-frames:
+	$(MAKE) -C nghttp2/support fuzz-frames FUZZ_CASES=$(FUZZ_CASES) FUZZ_SEED=$(FUZZ_SEED)
+
+fuzz-frames-sanitize:
+	$(MAKE) -C nghttp2/support fuzz-frames-sanitize FUZZ_CASES=$(FUZZ_CASES) FUZZ_SEED=$(FUZZ_SEED)
+
+fuzz-messages: build-async-tests
+	"$(ASYNC_TEST)" --framing-fuzz $(FRAMING_FUZZ_CASES)
+
+SOAK_RC_CYCLES ?= 25
+SOAK_RC_BATCHES ?= 20
+
+soak-rc: build-transport-tests
+	TRANSPORT_WORKERS="$(TRANSPORT_WORKERS)" SOAK_CYCLES="$(SOAK_RC_CYCLES)" SOAK_BATCHES="$(SOAK_RC_BATCHES)" SOAK_REPEATS="$(SOAK_REPEATS)" TEARDOWN_REPEATS="$(TEARDOWN_REPEATS)" TCP_ROUNDTRIPS="$(TCP_ROUNDTRIPS)" SOAK_TIMEOUT_MS="$(SOAK_TIMEOUT_MS)" RC_RESULTS="$(RC_RESULTS)" $(NODE) scripts/soak-matrix.mjs "$(TRANSPORT_TEST)"
+
+benchmark-compare-native:
+	$(MAKE) -C nghttp2/support build-native-benchmark build-baseline-benchmark BASELINE_SUPPORT="$(BASELINE_SUPPORT)"
+	BENCH_REPEATS="$(BENCH_REPEATS)" NATIVE_BENCH_ROUNDS="$(NATIVE_BENCH_ROUNDS)" RC_RESULTS="$(RC_RESULTS)" $(NODE) scripts/benchmark-compare.mjs native nghttp2/support/.native/benchmark-baseline nghttp2/support/.native/benchmark
+
+benchmark-compare-transport: build-transport-tests
+	@test -n "$(BASELINE_TRANSPORT_TEST)" || { echo "Set BASELINE_TRANSPORT_TEST" >&2; exit 1; }
+	TRANSPORT_WORKERS="$(TRANSPORT_WORKERS)" BENCH_REPEATS="$(BENCH_REPEATS)" RC_RESULTS="$(RC_RESULTS)" $(NODE) scripts/benchmark-compare.mjs transport "$(BASELINE_TRANSPORT_TEST)" "$(TRANSPORT_TEST)"

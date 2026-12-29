@@ -715,6 +715,7 @@ main = do
     ["--soak", cycles, batches] => soakMode cycles batches
     ["--profile"] => runMode (bufferProfile >> pollProfile)
     ["--benchmark"] => runMode benchmark
+    ["--serve-conformance"] => transportApp (attempt conformanceServe >>= reportResult)
     ["--serve-tcp"] => runMode (external False Nothing)
     ["--serve-tls"] => runMode (external True Nothing)
     ["--client-tcp", port] => clientMode False port

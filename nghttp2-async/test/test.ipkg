@@ -10,6 +10,8 @@ depends    = base
            , cptr
            , ref1
            , elin
+modules    = FramingFuzz
+           , PublicAPI
 main       = Main
 executable = nghttp2-async-test
 postbuild  = "make -C ../support test-install"

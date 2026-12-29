@@ -397,3 +397,13 @@ rejection, invalid transport progress and escaped handle rejection.
 [nghttp2]: https://nghttp2.org/
 
 [openssl]: https://github.com/Matthew-Mosior/idris2-openssl
+
+
+## Release-candidate validation
+
+The optional release checks include h2spec conformance endpoints, seeded
+malformed-frame and binary-message fuzzing, multiworker soak matrices,
+and paired native and full-stack benchmarks. See
+[release-candidate validation](docs/release-candidate.md) for commands,
+observed results and release gates, and [public API review](docs/public-api.md)
+for the application-facing contracts.
