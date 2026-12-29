@@ -13,6 +13,7 @@ depends    = base
            , async-posix
            , posix
 modules    = Fixtures
+           , Validation
 main       = Main
 executable = nghttp2-transport-test
 postbuild  = "make -C ../support test-install"

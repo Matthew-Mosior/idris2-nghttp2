@@ -310,6 +310,24 @@ readiness waiters on the same socket and identity-specific cancellation.
 See [transport integration](docs/transports.md#posix-poller-and-scheduler-selection)
 for ownership, scheduling and scalability details.
 
+## Transport validation and benchmarks
+
+The transport test suite includes concurrent full-duplex echo streams,
+stream-local cancellation, repeated socket disconnects and process descriptor
+count checks. Optional external interoperability checks exercise both client
+and server roles over TCP and authenticated TLS using Node's built-in HTTP/2
+API. No Node dependency is required for the libraries or normal tests.
+
+```sh
+make test-nghttp2-transport
+make test-transport-matrix
+make test-transport-interop
+make benchmark-transport
+```
+
+See [transport validation](docs/transport-validation.md) for setup, test
+contracts, benchmark interpretation and known limitations.
+
 ## Testing
 
 From the repository root, run all tests with:

@@ -5,6 +5,7 @@ import Data.C.Array
 import Data.Linear.Deferred
 import Data.Linear.Ref1
 import Data.List
+import Data.String
 import Data.Vect
 import Fixtures
 import IO.Async
@@ -15,6 +16,7 @@ import Network.HTTP2
 import Network.HTTP2.Internal.Buffer
 import Network.HTTP2.Transports
 import System
+import Validation
 
 %default covering
 
@@ -375,6 +377,12 @@ tlsChecks =
           poolChecks (tlsClientFactory {d = AF_INET} (fromNano 3000000000)
                        defaultTLSDeadlines client addr (PeerDNS "tls.example.test"))
                      (tlsAcceptFactory defaultTLSDeadlines server listener)
+        liftIO (putStrLn "  TLS concurrent duplex stress")
+        bounded "TLS duplex stress" $ withTCPListener {d = AF_INET} (IP4 [127,0,0,1] 0) 8 $ \listener => do
+          addr <- getsockname listener
+          stressRoundTrip "https" False (tlsClientFactory {d = AF_INET} (fromNano 3000000000)
+            defaultTLSDeadlines client addr (PeerDNS "tls.example.test"))
+            (tlsAcceptFactory defaultTLSDeadlines server listener)
         liftIO (putStrLn "  TLS ALPN rejection")
         alpnChecks lib
 
@@ -477,6 +485,18 @@ concurrentPollChecks =
           (ignore (poll client POLLOUT)))) (Data.List.replicate 64 ()))
           (traverse_ (\f => recover !(join f))) (traverse_ cancel)
 
+||| Report a typed validation outcome and return a failing process status.
+|||
+reportResult : Either (HSum [NGHTTP2Error, HTTP2Error, TransportError, OpenSSLError, Errno]) () -> Async Poll [] ()
+reportResult result =
+  case result of
+    Right () => liftIO (putStrLn "PASS: HTTP/2 TCP and TLS transports")
+    Left (Here e) => liftIO (putStrLn ("FAIL: " ++ show e) >> exitFailure)
+    Left (There (Here e)) => liftIO (putStrLn ("FAIL: " ++ show e) >> exitFailure)
+    Left (There (There (Here e))) => liftIO (putStrLn ("FAIL: " ++ show e) >> exitFailure)
+    Left (There (There (There (Here e)))) => liftIO (putStrLn ("FAIL: " ++ show e) >> exitFailure)
+    Left (There (There (There (There (Here e))))) => liftIO (putStrLn ("FAIL: " ++ show e) >> exitFailure)
+
 ||| Execute the transport checks in the POSIX event loop.
 |||
 checks : Async Poll [] ()
@@ -498,16 +518,79 @@ checks = do
     liftIO (putStrLn "Canceled accept")
     acceptCancelChecks
     liftIO (putStrLn "TLS round trip, deadlines, authentication, ALPN and pool reuse")
-    tlsChecks))
-  case result of
-    Right () => liftIO (putStrLn "PASS: HTTP/2 TCP and TLS transports")
-    Left (Here e) => liftIO (putStrLn ("FAIL: " ++ show e) >> exitFailure)
-    Left (There (Here e)) => liftIO (putStrLn ("FAIL: " ++ show e) >> exitFailure)
-    Left (There (There (Here e))) => liftIO (putStrLn ("FAIL: " ++ show e) >> exitFailure)
-    Left (There (There (There (Here e)))) => liftIO (putStrLn ("FAIL: " ++ show e) >> exitFailure)
-    Left (There (There (There (There (Here e))))) => liftIO (putStrLn ("FAIL: " ++ show e) >> exitFailure)
+    tlsChecks
+    liftIO (putStrLn "Peer disconnect and descriptor recovery")
+    bounded "Peer disconnect recovery" recoveryChecks
+    liftIO (putStrLn "TCP concurrent duplex stress after disconnects")
+    bounded "TCP duplex stress" (tcpStress False)))
+  reportResult result
 
-||| Run the integration suite using the transport-local poller.
+||| Run an external peer scenario for plaintext or authenticated TLS.
+|||
+external : Bool -> Maybe Bits16 -> TestAsync ()
+external secure port =
+  if secure then
+    withContextM $ \lib =>
+      withTLSContextM lib (ClientTLS TLS13Only) $ \client =>
+        withTLSContextM lib (ServerTLS TLS13Only NoClientAuth) $ \server => do
+          configure lib client server
+          configureHTTP2ALPN client
+          configureHTTP2ALPN server
+          case port of
+            Nothing => withTCPListener {d = AF_INET} (IP4 [127,0,0,1] 0) 8 $ \listener => do
+              announce !(getsockname listener)
+              interopServe (tlsAcceptFactory defaultTLSDeadlines server listener)
+            Just p => interopClient "https" (tlsClientFactory {d = AF_INET}
+              (fromNano 3000000000) defaultTLSDeadlines client (IP4 [127,0,0,1] p)
+              (PeerDNS "tls.example.test"))
+  else case port of
+    Nothing => withTCPListener {d = AF_INET} (IP4 [127,0,0,1] 0) 8 $ \listener => do
+      announce !(getsockname listener)
+      interopServe (tcpAcceptFactory listener)
+    Just p => interopClient "http" (tcpClientFactory {d = AF_INET} (fromNano 3000000000)
+                  (IP4 [127,0,0,1] p))
+
+||| Benchmark a fresh TCP and TLS multiplexed echo batch without time thresholds.
+|||
+benchmark : TestAsync ()
+benchmark = do
+  tcpStress True
+  withContextM $ \lib =>
+    withTLSContextM lib (ClientTLS TLS13Only) $ \client =>
+      withTLSContextM lib (ServerTLS TLS13Only NoClientAuth) $ \server => do
+        configure lib client server
+        configureHTTP2ALPN client
+        configureHTTP2ALPN server
+        withTCPListener {d = AF_INET} (IP4 [127,0,0,1] 0) 8 $ \listener => do
+          addr <- getsockname listener
+          stressRoundTrip "https" True (tlsClientFactory {d = AF_INET} (fromNano 3000000000)
+            defaultTLSDeadlines client addr (PeerDNS "tls.example.test"))
+            (tlsAcceptFactory defaultTLSDeadlines server listener)
+
+||| Run one bounded command with the same error reporting as the test suite.
+|||
+runMode : TestAsync () -> IO ()
+runMode action = transportApp (attempt (bounded "validation" action) >>= reportResult)
+
+||| Parse a nonzero TCP port without wraparound.
+|||
+clientMode : Bool -> String -> IO ()
+clientMode secure raw =
+  case parsePositive {a = Integer} raw of
+    Just n => if n > 0 && n <= 65535 then runMode (external secure (Just (cast n)))
+              else exitFailure
+    Nothing => exitFailure
+
+||| Run normal checks, an optional benchmark, or one external peer mode.
 |||
 main : IO ()
-main = transportApp checks
+main = do
+  args <- getArgs
+  case drop 1 args of
+    [] => transportApp checks
+    ["--benchmark"] => runMode benchmark
+    ["--serve-tcp"] => runMode (external False Nothing)
+    ["--serve-tls"] => runMode (external True Nothing)
+    ["--client-tcp", port] => clientMode False port
+    ["--client-tls", port] => clientMode True port
+    _ => putStrLn "Unknown transport test option" >> exitFailure
