@@ -1,5 +1,6 @@
 module Network.HTTP2.Transport.Internal.Adapter
 
+import Data.C.Array
 import IO.Async
 import Network.HTTP2.Error
 import Network.HTTP2.Transport
