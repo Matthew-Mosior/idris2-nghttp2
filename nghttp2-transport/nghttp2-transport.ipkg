@@ -8,6 +8,8 @@ sourcedir  = "src"
 depends    = base
            , nghttp2
            , nghttp2-async
+           , async-transport
+           , async-transport-tls
            , openssl
            , async
            , async-posix
@@ -20,7 +22,4 @@ modules    = Network.HTTP2.Transports
            , Network.HTTP2.Transport.Poller
            , Network.HTTP2.Transport.TCP
            , Network.HTTP2.Transport.TLS
-           , Network.HTTP2.Transport.Internal.Native
-           , Network.HTTP2.Transport.Internal.Deadline
-prebuild   = "make -C support"
-preinstall = "make -C support install"
+           , Network.HTTP2.Transport.Internal.Adapter

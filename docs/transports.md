@@ -1,16 +1,21 @@
 # Asynchronous TCP and TLS transports
 
 The optional `nghttp2-transport` package adapts connected byte streams to
-the existing `nghttp2-async` driver. Neither the low-level nghttp2 bindings
-nor the transport-independent async package acquire an OpenSSL dependency.
+the existing `nghttp2-async` driver. TCP sockets, the POSIX poller, transport
+deadlines and TLS I/O are now implemented in the separate
+[idris2-async-transport](https://github.com/Matthew-Mosior/idris2-async-transport)
+repository. The adapter retains the fixed HTTP/2 wire buffer, ALPN policy
+and pool/server factories. Neither the low-level nghttp2 bindings nor the
+transport-independent async package acquires an OpenSSL dependency.
 
 ```mermaid
 flowchart TD
     A[Application / gRPC] --> B[Client pool or server supervisor]
     B --> C[Managed HTTP/2 driver]
     C --> D[Transport]
-    D --> E[Plain TCP]
-    D --> F[Authenticated TLS]
+    D --> I[nghttp2-transport adapter]
+    I --> E[async-transport TCP]
+    I --> F[async-transport-tls, h2 required by adapter]
     F --> G[idris2-openssl asynchronous driver]
     E --> H[Nonblocking POSIX socket]
     G --> H
@@ -18,11 +23,44 @@ flowchart TD
 
 ## Building
 
-Requirements are the existing nghttp2 dependencies, OpenSSL 3.5 or newer
-and the companion idris2-openssl update exposing
-`readAsyncTLSUntilShutdown`. The root Pack configuration uses a sibling
-`../idris2-openssl` checkout during development. After the companion change
-is published, it can instead be configured as a pinned Git dependency.
+Requirements are the existing nghttp2 dependencies, the two packages from
+idris2-async-transport, OpenSSL 3.5 or newer, and idris2-openssl with terminal
+TLS read retirement and shutdown drain.
+
+Place the new `idris2-async-transport` repository beside this repository,
+then add these entries to the existing root `pack.toml` (do not duplicate
+any already registered package):
+
+```toml
+[custom.all.async-transport]
+type = "local"
+path = "../idris2-async-transport/async-transport"
+ipkg = "async-transport.ipkg"
+test = "test/test.ipkg"
+
+[custom.all.async-transport-tls]
+type = "local"
+path = "../idris2-async-transport/async-transport-tls"
+ipkg = "async-transport-tls.ipkg"
+test = "test/test.ipkg"
+```
+
+Register OpenSSL as before, either from a sufficiently recent sibling
+checkout or using the pinned Git entry below if not already configured:
+
+```toml
+[custom.all.openssl]
+type = "github"
+url = "https://github.com/Matthew-Mosior/idris2-openssl"
+commit = "fa95f4846e78467f7578f3d02e59b912b310ab5e"
+ipkg = "openssl.ipkg"
+```
+
+Pack builds the new native shim as a dependency. The adapter itself has no
+native C library or package build hooks. Its test-install hook copies the
+shared async-transport, nghttp2 and OpenSSL libraries into the test application
+directory. If using a differently located source checkout set
+`ASYNC_TRANSPORT_SUPPORT` to its async-transport support directory.
 
 ```sh
 make -C nghttp2-transport/support test-c
@@ -46,7 +84,7 @@ pack run
 | `tcpClientFactory` | Supply a fresh connection to a client pool |
 | `tcpAcceptFactory` | Supply an accepted connection to the server |
 
-The socket support shim uses nonblocking recv/send/sendmsg, exact checked slice
+The shared async-transport socket support shim uses nonblocking recv/send/sendmsg, exact checked slice
 offsets, advisory readiness retries, and platform-specific SIGPIPE
 suppression. Separate owning readiness descriptors avoid competing read,
 write and accept registrations on pollers that track one waiter per
@@ -145,8 +183,8 @@ access buffers after scope exit or reuse sockets concurrently.
 
 ## POSIX poller and scheduler selection
 
-The transport package includes a portable poller implementing the existing
-`IO.Async.Loop.Poller.Poller` interface. No fork or patch of idris2-async
+The adapter reexports the portable poller from async-transport, implementing
+the existing `IO.Async.Loop.Poller.Poller` interface. No fork or patch of idris2-async
 is required. Select it explicitly at the application entry point:
 
 ```idris
@@ -183,13 +221,25 @@ join all outstanding waits before closing or reusing a borrowed fd.
 Release seals the registry and retires unclaimed waiters without running
 callbacks on a stopped scheduler. In-flight callbacks finish normally.
 
-The poller is scoped to this package. It uses a portable POSIX poll
+The poller is scoped to the shared transport package. It uses a portable POSIX poll
 snapshot, not epoll or kqueue, and registry updates scan the waiter list.
 It is intended for modest descriptor counts. The upstream scheduler
 polls at intervals of up to ten milliseconds, so new registrations
 may wait until the next snapshot. The existing TCP socket duplicates
 are retained to support other PollH implementations and the current
 OpenSSL adapter.
+
+## API migration
+
+The existing import paths and HTTP/2 transport factories remain available.
+`TLSDeadlines` and `TransportError` are reexported from the new packages.
+Match ALPN rejection as `ALPNMismatch` instead of `HTTP2ALPNMismatch`.
+`withTCPSocket` additionally requires `Has TransportError es` to carry shared
+transport errors. HTTP/2 buffer range checks continue to return
+`HTTP2Error.InvalidBufferRange`.
+
+Native socket tests are now maintained in async-transport. The existing
+HTTP/2 integration tests remain in this repository.
 
 ## Validation
 

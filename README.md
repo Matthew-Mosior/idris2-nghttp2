@@ -9,7 +9,7 @@ provide incoming bytes and transmit serialized output over a transport
 of their choice. The companion `nghttp2-async` package in this repository
 provides a single-owner asynchronous session driver. The optional
 `nghttp2-transport` package supplies scoped asynchronous TCP and TLS
-transports using the POSIX and OpenSSL libraries.
+transports using the shared [idris2-async-transport][async-transport] library.
 
 ## Repository structure
 
@@ -45,7 +45,6 @@ idris2-nghttp2/
 │   ├── test/
 │   │   ├── build/
 │   │   ├── src/
-│   │   ├── test.c
 │   │   └── test.ipkg
 │   └── nghttp2-transport.ipkg
 ├── docs/
@@ -284,12 +283,15 @@ admission and ownership rules, response streaming and shutdown behavior.
 The optional `nghttp2-transport` package provides async TCP listeners,
 connections, and authenticated TLS with mandatory `h2` ALPN negotiation.
 It works with the existing client pools and server admission supervisor.
-It depends on the companion [idris2-openssl][openssl] library with terminal
-read retirement support and OpenSSL 3.5 or newer.
+It delegates the socket operations, readiness poller, deadlines and TLS I/O
+to `async-transport` and `async-transport-tls` from the companion
+[idris2-async-transport][async-transport] repository. It also requires
+[idris2-openssl][openssl] with terminal read retirement and OpenSSL 3.5
+or newer.
 
-For development, the root Pack configuration expects a sibling checkout
-of `idris2-openssl` containing the corresponding TLS update. Adjust the
-local dependency path if necessary.
+For development, register both shared transport packages from a sibling
+checkout in the local root Pack configuration. See the
+[transport build instructions](docs/transports.md#building).
 
 ```sh
 (cd nghttp2-transport && pack build)
@@ -301,8 +303,9 @@ deadlines, ALPN, authentication and shutdown contracts.
 
 ## Transport-local POSIX polling
 
-`nghttp2-transport` provides `Network.HTTP2.Transport.Poller`, a
-concurrency-safe POSIX poller compatible with the unmodified
+`nghttp2-transport` reexports the shared `async-transport` poller through
+`Network.HTTP2.Transport.Poller`. It is a concurrency-safe POSIX poller
+compatible with the unmodified
 `async-posix` scheduler. Use `transportApp` rather than `simpleApp`
 at your application entry point, or pass `transportPoller` to
 the existing POSIX `app` runner. It supports independent one-shot
@@ -395,15 +398,5 @@ short writes, HTTP/2 headers, DATA and trailers. They also check command
 rejection, invalid transport progress and escaped handle rejection.
 
 [nghttp2]: https://nghttp2.org/
-
 [openssl]: https://github.com/Matthew-Mosior/idris2-openssl
-
-
-## Release-candidate validation
-
-The optional release checks include h2spec conformance endpoints, seeded
-malformed-frame and binary-message fuzzing, multiworker soak matrices,
-and paired native and full-stack benchmarks. See
-[release-candidate validation](docs/release-candidate.md) for commands,
-observed results and release gates, and [public API review](docs/public-api.md)
-for the application-facing contracts.
+[async-transport]: https://github.com/Matthew-Mosior/idris2-async-transport

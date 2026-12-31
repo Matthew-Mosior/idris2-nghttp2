@@ -302,7 +302,7 @@ alpnChecks lib =
             (fromNano 3000000000) defaultTLSDeadlines client addr
             (PeerDNS "tls.example.test") (\_ => throw InvalidState)))
           case result of
-            Left (There (There (Here HTTP2ALPNMismatch))) => pure ()
+            Left (There (There (Here ALPNMismatch))) => pure ()
             _ => throw InvalidState) cancel
 
 ||| Drain a pooled stream and check the response bytes.

@@ -1,39 +1,37 @@
 IDRIS ?= idris2
-TARGET = http2-transport-idris
-TARGET_VERSION ?= 0.1.0
 NGHTTP2_SUPPORT ?= ../../nghttp2/support
+ASYNC_TRANSPORT_SUPPORT ?= ../../../idris2-async-transport/async-transport/support
+ASYNC_TRANSPORT_VERSION ?= 0.1.0
 OPENSSL_SUPPORT ?= ../../../idris2-openssl/support
 OPENSSL_VERSION ?= 0.1.0
-CC ?= cc
-CFLAGS ?= -O3 -Wall -Wextra -Wpedantic
 
 ifeq ($(shell uname -s),Darwin)
 EXT = dylib
-SHARED = -dynamiclib
 else
 EXT = so
-SHARED = -shared
 endif
 
-LIB = $(TARGET).$(EXT)
 APPDIR = ../test/build/exec/nghttp2-transport-test_app
 
-.PHONY: all install test-install test-c clean
+.PHONY: test-install test-c test-sanitize clean
 
-all: $(LIB)
-
-$(LIB): http2-transport-idris.c http2-transport-idris.h Makefile
-	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 -fPIC $(SHARED) $< $(LDFLAGS) -o $@
-
-install: all
-	mkdir -p "$$($(IDRIS) --libdir)/nghttp2-transport-$(TARGET_VERSION)/lib"
-	install $(LIB) "$$($(IDRIS) --libdir)/nghttp2-transport-$(TARGET_VERSION)/lib/"
-
-test-install: all
+test-install:
 	$(MAKE) -C "$(NGHTTP2_SUPPORT)" all
 	mkdir -p "$(APPDIR)"
-	install $(LIB) "$(APPDIR)/"
 	install "$(NGHTTP2_SUPPORT)/nghttp2-idris.$(EXT)" "$(APPDIR)/"
+	@set -e; \
+	libdir="$$($(IDRIS) --libdir)"; \
+	lib="$$libdir/async-transport-$(ASYNC_TRANSPORT_VERSION)/lib/async-transport-idris.$(EXT)"; \
+	if [ -f "$(ASYNC_TRANSPORT_SUPPORT)/Makefile" ]; then \
+		$(MAKE) -C "$(ASYNC_TRANSPORT_SUPPORT)" all; \
+		install "$(ASYNC_TRANSPORT_SUPPORT)/async-transport-idris.$(EXT)" "$(APPDIR)/"; \
+	elif [ -f "$$lib" ]; then \
+		install "$$lib" "$(APPDIR)/"; \
+	else \
+		echo "Async transport shim not found: $$lib" >&2; \
+		echo "Set ASYNC_TRANSPORT_SUPPORT to the async-transport support directory." >&2; \
+		exit 1; \
+	fi
 	@set -e; \
 	libdir="$$($(IDRIS) --libdir)"; \
 	lib="$$libdir/openssl-$(OPENSSL_VERSION)/lib/openssl-idris.$(EXT)"; \
@@ -48,25 +46,12 @@ test-install: all
 		exit 1; \
 	fi
 
-.native/test: ../test/test.c http2-transport-idris.c http2-transport-idris.h Makefile
-	mkdir -p .native
-	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 -I. ../test/test.c http2-transport-idris.c $(LDFLAGS) -o $@
+test-c:
+	$(MAKE) -C "$(ASYNC_TRANSPORT_SUPPORT)" test-c
 
-test-c: .native/test
-	.native/test
+test-sanitize:
+	$(MAKE) -C "$(ASYNC_TRANSPORT_SUPPORT)" test-sanitize
 
 clean:
 	rm -rf .native
-	rm -f $(TARGET).so $(TARGET).dylib
-
-
-# Keep instrumented binaries separate from the installed FFI library.
-.PHONY: test-sanitize
-SANITIZER_FLAGS ?= -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
-
-.native/test-sanitize: ../test/test.c http2-transport-idris.c http2-transport-idris.h Makefile
-	mkdir -p .native
-	$(CC) $(CPPFLAGS) $(SANITIZER_FLAGS) -std=c11 -I. ../test/test.c http2-transport-idris.c $(LDFLAGS)  -o $@
-
-test-sanitize: .native/test-sanitize
-	.native/test-sanitize
+	rm -f http2-transport-idris.so http2-transport-idris.dylib
